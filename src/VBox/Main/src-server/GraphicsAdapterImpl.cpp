@@ -238,7 +238,8 @@ HRESULT GraphicsAdapter::setVRAMSize(ULONG aVRAMSize)
     if (FAILED(adep.hrc())) return adep.hrc();
 
     ULONG uMin, uMax;
-    HRESULT hrc = PlatformProperties::s_getSupportedVRAMRange(mData->graphicsControllerType, mData->fAccelerate3D,
+    HRESULT hrc = PlatformProperties::s_getSupportedVRAMRange(mParent->i_getPlatform()->i_getArchitecture(),
+                                                              mData->graphicsControllerType, mData->fAccelerate3D,
                                                               &uMin, &uMax, NULL /* aStrideSizeMB */);
     if (FAILED(hrc))
         return setError(hrc,
