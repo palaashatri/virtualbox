@@ -688,7 +688,20 @@ DECLCALLBACK(int) ShClWinDataObject::readThread(PSHCLTRANSFER pTransfer, void *p
 
         LogFlowFunc(("cRoots=%RU64\n\n", cRoots));
 
-        for (uint32_t i = 0; i < cRoots; i++)
+        /*
+         * The root list comes from the other side and can be empty (for example when
+         * the guest announced an URI list but does not provide any entries for it).
+         * Treat this as a regular transfer error instead of hitting the assertion below.
+         */
+        if (!cRoots)
+        {
+            LogRelMax(16, ("Shared Clipboard: Transfer %RU16/%RU64 in session %RU16 has no root entries\n",
+                           ShClTransferKeyGetTransferId(&pTransfer->State.Key), pTransfer->State.Key.uGeneration,
+                           ShClTransferKeyGetSessionId(&pTransfer->State.Key)));
+            rc = VERR_SHCLPB_NO_DATA;
+        }
+
+        for (uint32_t i = 0; RT_SUCCESS(rc) && i < cRoots; i++)
         {
             PCSHCLLISTENTRY pRootEntry = ShClTransferRootsEntryGet(pTransfer, i);
             AssertPtrBreakStmt(pRootEntry, rc = VERR_INVALID_POINTER);
@@ -804,13 +817,25 @@ DECLCALLBACK(int) ShClWinDataObject::readThread(PSHCLTRANSFER pTransfer, void *p
             rc = RTSemEventSignal(pThis->m_EventListComplete);
             if (RT_SUCCESS(rc))
             {
-                AssertReleaseMsg(pThis->m_lstEntries.size(),
-                                 ("Shared Clipboard: No transfer root entries found -- should not happen, please file a bug report\n"));
+                pThis->lock();
+                size_t const cEntries = pThis->m_lstEntries.size();
+                pThis->unlock();
+
+                if (!cEntries)
+                {
+                    LogRelMax(16, ("Shared Clipboard: Transfer %RU16/%RU64 in session %RU16 has no file-system entries\n",
+                                   ShClTransferKeyGetTransferId(&pTransfer->State.Key), pTransfer->State.Key.uGeneration,
+                                   ShClTransferKeyGetSessionId(&pTransfer->State.Key)));
+                    rc = VERR_SHCLPB_NO_DATA;
+                }
 
                 LogRel2(("Shared Clipboard: Waiting for transfer to complete ...\n"));
 
                 for (;;)
                 {
+                    if (RT_FAILURE(rc)) /* Nothing to wait for if the listing is unusable. */
+                        break;
+
                     if (ASMAtomicReadBool(&pTransfer->Thread.fStop))
                         break;
 
