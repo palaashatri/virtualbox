@@ -1153,9 +1153,20 @@ SUPR3DECL(int) SUPR3HardenedLdrLoadPlugIn(const char *pszFilename, PRTLDRMOD phL
 
 #ifdef VBOX_WITH_HARDENING
     /*
+     * Make sure the file verifier is initialized before using it.  This API
+     * may be used without initializing the rest of SUPLib.
+     */
+    int rc = SUPR3HardenedVerifyInit();
+    if (RT_FAILURE(rc))
+    {
+        LogRel(("SUPR3HardenedLdrLoadPlugIn: SUPR3HardenedVerifyInit failed, rc=%Rrc\n", rc));
+        return RTErrInfoSet(pErrInfo, rc, "SUPR3HardenedVerifyInit failed");
+    }
+
+    /*
      * Verify the image file.
      */
-    int rc = supR3HardenedVerifyFile(pszFilename, RTHCUINTPTR_MAX, true /*fMaybe3rdParty*/, pErrInfo);
+    rc = supR3HardenedVerifyFile(pszFilename, RTHCUINTPTR_MAX, true /*fMaybe3rdParty*/, pErrInfo);
     if (RT_FAILURE(rc))
     {
         if (!RTErrInfoIsSet(pErrInfo))
