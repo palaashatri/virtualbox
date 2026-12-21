@@ -1389,17 +1389,27 @@ static DECLCALLBACK(int) vusbR3RhSavePrep(PPDMDRVINS pDrvIns, PSSMHANDLE pSSM)
         {
             if (!VUSBIDevIsSavedStateSupported(&pDev->IDevice))
             {
-                int rc = vusbHubDetach(pThis, pDev);
-                AssertRC(rc);
-
                 /*
-                 * Save the device pointers here so we can reattach them afterwards.
-                 * Note that the actual reattaching happens in the Resume handler, not
-                 * in the Done handler, because memory writes are still disallowed when
-                 * the Done handler is called.
+                 * The device might already be detached if a previous save was
+                 * aborted (canceled) and the VM hasn't resumed yet, in which case
+                 * it is already stashed at this port waiting for reattachment.
+                 * Calling vusbHubDetach() again would use the invalid i16Port
+                 * value and corrupt memory.
                  */
-                Assert(!pThis->apDevByPort[i]);
-                pThis->apDevByPort[i] = pDev;
+                if (pDev->i16Port != -1)
+                {
+                    int rc = vusbHubDetach(pThis, pDev);
+                    AssertRC(rc);
+
+                    /*
+                     * Save the device pointers here so we can reattach them afterwards.
+                     * Note that the actual reattaching happens in the Resume handler, not
+                     * in the Done handler, because memory writes are still disallowed when
+                     * the Done handler is called.
+                     */
+                    Assert(!pThis->apDevByPort[i]);
+                    pThis->apDevByPort[i] = pDev;
+                }
                 vusbDevRelease(pDev, "SavePrep");
             }
         }
@@ -1552,17 +1562,26 @@ static DECLCALLBACK(void *) vusbRhQueryInterface(PPDMIBASE pInterface, const cha
 static DECLCALLBACK(void) vusbRhResume(PPDMDRVINS pDrvIns)
 {
     VMRESUMEREASON enmReason = PDMDrvHlpVMGetResumeReason(pDrvIns);
+    PVUSBROOTHUB pThis = PDMINS_2_DATA(pDrvIns, PVUSBROOTHUB);
 
     LogFlowFunc(("enmReason=%u\n", enmReason));
-    if (enmReason == VMRESUMEREASON_STATE_SAVED)
+    RT_NOREF(enmReason);
+    /*
+     * Reattach devices detached by vusbR3RhSavePrep() if a save was in progress.
+     * This can't be keyed off the resume reason: after a successful save-and-continue
+     * (snapshot) the reason is STATE_SAVED, but if the save was aborted or canceled
+     * Console resumes with STATE_RESTORED instead (see Console::i_saveState()), and
+     * if the VM was already paused the resume happens later with reason USER.  If the
+     * devices are not reattached, USB processing stays disabled and the next save
+     * crashes in vusbHubDetach() because the stashed devices have i16Port == -1.
+     */
+    if (ASMAtomicReadBool(&pThis->fSavingState))
     {
-        PVUSBROOTHUB pThis = PDMINS_2_DATA(pDrvIns, PVUSBROOTHUB);
         PVUSBDEV     aPortsOld[VUSB_DEVICES_MAX];
         unsigned     i;
         /* Save the current data. */
         memcpy(aPortsOld, pThis->apDevByPort, sizeof(aPortsOld));
         AssertCompile(sizeof(aPortsOld) == sizeof(pThis->apDevByPort));
-        Assert(ASMAtomicReadBool(&pThis->fSavingState));
 
         /*
         * NULL the dev pointers.
