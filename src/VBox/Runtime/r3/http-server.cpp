@@ -613,6 +613,14 @@ static int rtHttpServerSendResponseHdrEx(PRTHTTPSERVERCLIENT pClient, PRTHTTPHEA
     rc = RTHttpHeaderListAdd(HdrLst, "Server", "Oracle VirtualBox", strlen("Oracle VirtualBox"), RTHTTPHEADERLISTADD_F_BACK);
     AssertRCReturn(rc, rc);
 
+    /*
+     * This server handles exactly one request per connection and closes it afterwards.
+     * Tell the client so explicitly, otherwise HTTP/1.1 clients keep the connection
+     * open for reuse and the listener can block for up to 30s draining it on close.
+     */
+    rc = RTHttpHeaderListAdd(HdrLst, "Connection", "close", strlen("close"), RTHTTPHEADERLISTADD_F_BACK);
+    AssertRCReturn(rc, rc);
+
 #ifdef IPRT_HTTP_WITH_WEBDAV
     rc = RTHttpHeaderListAdd(HdrLst, "Allow", "GET, HEAD, PROPFIND", strlen("GET, HEAD, PROPFIND"), RTHTTPHEADERLISTADD_F_BACK);
     AssertRCReturn(rc, rc);
@@ -821,20 +829,6 @@ static DECLCALLBACK(int) rtHttpServerHandleGET(PRTHTTPSERVERCLIENT pClient, PRTH
             pszMIMEHint = NULL;
         }
         AssertRCBreak(rc);
-
-        if (pClient->State.msKeepAlive)
-        {
-            /* If the client requested to keep alive the connection,
-             * always override this with 30s and report this back to the client. */
-            pClient->State.msKeepAlive = RT_MS_30SEC; /** @todo Make this configurable. */
-#ifdef DEBUG_andy
-            pClient->State.msKeepAlive = 5000;
-#endif
-            cch = RTStrPrintf2(szVal, sizeof(szVal), "timeout=%RU64", pClient->State.msKeepAlive / RT_MS_1SEC); /** @todo No pipelining support here yet. */
-            AssertBreakStmt(cch, rc = VERR_BUFFER_OVERFLOW);
-            rc = RTHttpHeaderListAdd(HdrLst, "Keep-Alive", szVal, strlen(szVal), RTHTTPHEADERLISTADD_F_BACK);
-            AssertRCBreak(rc);
-        }
 
         rc = rtHttpServerSendResponseEx(pClient, enmStsResponse, &HdrLst);
 
@@ -1256,14 +1250,7 @@ static int rtHttpServerParseRequest(PRTHTTPSERVERCLIENT pClient, const char *psz
          * Process headers, if any.
          */
         if (cReq > 1)
-        {
             rc = rtHttpServerParseHeaders(pReq->hHdrLst, cReq - 1, &ppapszReq[1]);
-            if (RT_SUCCESS(rc))
-            {
-                if (RTHttpHeaderListGet(pReq->hHdrLst, "Connection", RTSTR_MAX))
-                    pClient->State.msKeepAlive = RT_MS_30SEC; /** @todo Insert the real value here. */
-            }
-        }
         break;
     } /* for (;;) */
 
