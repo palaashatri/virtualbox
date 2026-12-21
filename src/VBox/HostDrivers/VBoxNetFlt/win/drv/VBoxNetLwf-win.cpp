@@ -1166,7 +1166,17 @@ static NDIS_STATUS vboxNetLwfWinAttach(IN NDIS_HANDLE hFilter, IN NDIS_HANDLE hD
     if (pParameters->DefaultOffloadConfiguration)
         pModuleCtx->cbOffloadConfig = pParameters->DefaultOffloadConfiguration->Header.Size;
     else
-        vboxNetLwfLogErrorEvent(IO_ERR_INTERNAL_ERROR, STATUS_SUCCESS, 8);
+    {
+        /*
+         * Not all miniports provide a default offload configuration (software
+         * adapters, VPN, Wi-Fi Direct, ...). This is not an error: we keep the
+         * best guess above and offloading simply stays disabled for this module.
+         * Do not log an error event here: it fires on every (re-)attach of such
+         * an adapter, for example after each sleep/resume cycle, and only spams
+         * the event log with Event ID 12 (IO_ERR_INTERNAL_ERROR).
+         */
+        Log(("vboxNetLwfWinAttach: no default offload configuration, offloading stays disabled\n"));
+    }
 
     pModuleCtx->pSavedOffloadConfig =
         (PNDIS_OFFLOAD)NdisAllocateMemoryWithTagPriority(hFilter, pModuleCtx->cbOffloadConfig,
