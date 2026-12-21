@@ -666,6 +666,11 @@ static DXGI_FORMAT vmsvgaDXSurfaceFormat2Dxgi(SVGA3dSurfaceFormat format)
 
 #define DXGI_FORMAT_ DXGI_FORMAT_UNKNOWN
     /** @todo More formats. */
+    /* Formats without an exact DXGI equivalent are deliberately left unmapped (DXGI_FORMAT_):
+     * - The luminance formats need a shader swizzle, a plain R/RG format changes the sampled color.
+     * - SVGA3D_A2R10G10B10 has red and blue in the opposite order of DXGI_FORMAT_R10G10B10A2_UNORM.
+     * - SVGA3D_A4R4G4B4 (DXGI_FORMAT_B4G4R4A4_UNORM) would require D3D11.1.
+     */
     switch (format)
     {
 #ifdef DX_REPLACE_X8_WITH_A8
@@ -686,11 +691,11 @@ static DXGI_FORMAT vmsvgaDXSurfaceFormat2Dxgi(SVGA3dSurfaceFormat format)
         case SVGA3D_LUMINANCE4_ALPHA4:          return DXGI_FORMAT_;
         case SVGA3D_LUMINANCE16:                return DXGI_FORMAT_;
         case SVGA3D_LUMINANCE8_ALPHA8:          return DXGI_FORMAT_;
-        case SVGA3D_DXT1:                       return DXGI_FORMAT_;
-        case SVGA3D_DXT2:                       return DXGI_FORMAT_;
-        case SVGA3D_DXT3:                       return DXGI_FORMAT_;
-        case SVGA3D_DXT4:                       return DXGI_FORMAT_;
-        case SVGA3D_DXT5:                       return DXGI_FORMAT_;
+        case SVGA3D_DXT1:                       return DXGI_FORMAT_BC1_UNORM;
+        case SVGA3D_DXT2:                       return DXGI_FORMAT_BC2_UNORM;
+        case SVGA3D_DXT3:                       return DXGI_FORMAT_BC2_UNORM;
+        case SVGA3D_DXT4:                       return DXGI_FORMAT_BC3_UNORM;
+        case SVGA3D_DXT5:                       return DXGI_FORMAT_BC3_UNORM;
         case SVGA3D_BUMPU8V8:                   return DXGI_FORMAT_;
         case SVGA3D_BUMPL6V5U5:                 return DXGI_FORMAT_;
         case SVGA3D_BUMPX8L8V8U8:               return DXGI_FORMAT_;
@@ -703,16 +708,16 @@ static DXGI_FORMAT vmsvgaDXSurfaceFormat2Dxgi(SVGA3dSurfaceFormat format)
         case SVGA3D_CxV8U8:                     return DXGI_FORMAT_;
         case SVGA3D_X8L8V8U8:                   return DXGI_FORMAT_;
         case SVGA3D_A2W10V10U10:                return DXGI_FORMAT_;
-        case SVGA3D_ALPHA8:                     return DXGI_FORMAT_;
+        case SVGA3D_ALPHA8:                     return DXGI_FORMAT_A8_UNORM;
         case SVGA3D_R_S10E5:                    return DXGI_FORMAT_;
         case SVGA3D_R_S23E8:                    return DXGI_FORMAT_;
         case SVGA3D_RG_S10E5:                   return DXGI_FORMAT_;
         case SVGA3D_RG_S23E8:                   return DXGI_FORMAT_;
         case SVGA3D_BUFFER:                     return DXGI_FORMAT_;
         case SVGA3D_Z_D24X8:                    return DXGI_FORMAT_;
-        case SVGA3D_V16U16:                     return DXGI_FORMAT_;
-        case SVGA3D_G16R16:                     return DXGI_FORMAT_;
-        case SVGA3D_A16B16G16R16:               return DXGI_FORMAT_;
+        case SVGA3D_V16U16:                     return DXGI_FORMAT_R16G16_SNORM;
+        case SVGA3D_G16R16:                     return DXGI_FORMAT_R16G16_UNORM;
+        case SVGA3D_A16B16G16R16:               return DXGI_FORMAT_R16G16B16A16_UNORM;
         case SVGA3D_UYVY:                       return DXGI_FORMAT_;
         case SVGA3D_YUY2:                       return DXGI_FORMAT_YUY2;
         case SVGA3D_NV12:                       return DXGI_FORMAT_NV12;
@@ -1063,19 +1068,37 @@ static SVGA3dSurfaceFormat vmsvgaDXDevCapDxfmt2Format(SVGA3dDevCapIndex enmDevCa
 
 static int vmsvgaDXCheckFormatSupportPreDX(PVMSVGA3DSTATE pState, SVGA3dSurfaceFormat enmFormat, uint32_t *pu32DevCap)
 {
-    int rc = VINF_SUCCESS;
-
     *pu32DevCap = 0;
 
     DXGI_FORMAT const dxgiFormat = vmsvgaDXSurfaceFormat2Dxgi(enmFormat);
-    if (dxgiFormat != DXGI_FORMAT_UNKNOWN)
-    {
-        RT_NOREF(pState);
-        /** @todo Implement */
-    }
-    else
-        rc = VERR_NOT_SUPPORTED;
-    return rc;
+    if (dxgiFormat == DXGI_FORMAT_UNKNOWN)
+        return VINF_SUCCESS;
+
+    ID3D11Device *pDevice = pState->pBackend->dxDevice.pDevice;
+    UINT FormatSupport = 0;
+    HRESULT hr = pDevice->CheckFormatSupport(dxgiFormat, &FormatSupport);
+    if (FAILED(hr))
+        return VINF_SUCCESS;
+
+    /* Translate the DXGI format support to the legacy SVGA3DFORMAT_OP_* mask.
+     * Always return success here: the guest takes a failed query as a hint to use the
+     * default (optimistic) capabilities of the format, while a zero mask means that
+     * the format is not supported. */
+    if (FormatSupport & D3D11_FORMAT_SUPPORT_TEXTURE2D)
+        *pu32DevCap |= SVGA3DFORMAT_OP_TEXTURE;
+    if (FormatSupport & D3D11_FORMAT_SUPPORT_TEXTURECUBE)
+        *pu32DevCap |= SVGA3DFORMAT_OP_CUBETEXTURE;
+    if (FormatSupport & D3D11_FORMAT_SUPPORT_TEXTURE3D)
+        *pu32DevCap |= SVGA3DFORMAT_OP_VOLUMETEXTURE;
+    if (FormatSupport & D3D11_FORMAT_SUPPORT_RENDER_TARGET)
+        *pu32DevCap |= SVGA3DFORMAT_OP_OFFSCREEN_RENDERTARGET
+                    |  SVGA3DFORMAT_OP_SAME_FORMAT_RENDERTARGET
+                    |  SVGA3DFORMAT_OP_OFFSCREENPLAIN;
+    if (FormatSupport & D3D11_FORMAT_SUPPORT_DEPTH_STENCIL)
+        *pu32DevCap |= SVGA3DFORMAT_OP_ZSTENCIL
+                    |  SVGA3DFORMAT_OP_ZSTENCIL_WITH_ARBITRARY_COLOR_DEPTH;
+
+    return VINF_SUCCESS;
 }
 
 
