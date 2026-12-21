@@ -338,9 +338,18 @@ static NTSTATUS vboxUsbRtCacheDescriptors(PVBOXUSBDEV_EXT pDevExt)
             Assert(pDr);
             if (pDr)
             {
+                /*
+                 * The device controls bNumConfigurations, so don't trust it to
+                 * fit in the cfgdescr array.
+                 */
+                UCHAR const cCfgs = RT_MIN(pDevExt->Rt.devdescr->bNumConfigurations, (UCHAR)VBOXUSBRT_MAX_CFGS);
+                if (cCfgs != pDevExt->Rt.devdescr->bNumConfigurations)
+                    Log(("vboxUsbRtCacheDescriptors: %u configurations, only caching %u\n",
+                         pDevExt->Rt.devdescr->bNumConfigurations, cCfgs));
                 UCHAR i = 0;
-                for (; i < pDevExt->Rt.devdescr->bNumConfigurations; ++i)
+                for (; i < cCfgs; ++i)
                 {
+                    RtlZeroMemory(pDr, sizeof(*pDr));
                     Status = VBoxUsbToolGetDescriptor(pDevExt->pLowerDO, pDr, sizeof (USB_CONFIGURATION_DESCRIPTOR), USB_CONFIGURATION_DESCRIPTOR_TYPE, i, 0, RT_INDEFINITE_WAIT);
                     if (!NT_SUCCESS(Status))
                     {
@@ -348,6 +357,12 @@ static NTSTATUS vboxUsbRtCacheDescriptors(PVBOXUSBDEV_EXT pDevExt)
                     }
 
                     USHORT uTotalLength = pDr->wTotalLength;
+                    if (uTotalLength < sizeof (USB_CONFIGURATION_DESCRIPTOR))
+                    {
+                        Status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+
                     pDevExt->Rt.cfgdescr[i] = (PUSB_CONFIGURATION_DESCRIPTOR)vboxUsbMemAlloc(uTotalLength);
                     if (!pDevExt->Rt.cfgdescr[i])
                     {
