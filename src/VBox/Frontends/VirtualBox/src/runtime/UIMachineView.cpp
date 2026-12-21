@@ -2178,10 +2178,13 @@ QSize UIMachineView::scaledForward(QSize size) const
 
 QSize UIMachineView::scaledBackward(QSize size) const
 {
-    /* Take the device-pixel-ratio into account: */
+    /* Take the device-pixel-ratio into account:
+     * Note that truncating here loses a pixel for fractional ratios, e.g. a
+     * 5120 px wide screen at 150% is reported by Qt as 3413 logical pixels,
+     * and 3413 * 1.5 = 5119.5 would be truncated to 5119. */
     const double dDevicePixelRatio = frameBuffer()->devicePixelRatio();
     if (frameBuffer()->useUnscaledHiDPIOutput())
-        size = QSize((int)(size.width() * dDevicePixelRatio), (int)(size.height() * dDevicePixelRatio));
+        size = QSize(qRound(size.width() * dDevicePixelRatio), qRound(size.height() * dDevicePixelRatio));
 
     /* Take the scale-factor into account: */
     const double dScaleFactor = frameBuffer()->scaleFactor();
