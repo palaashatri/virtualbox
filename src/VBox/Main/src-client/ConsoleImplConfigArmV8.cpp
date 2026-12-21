@@ -820,7 +820,16 @@ int Console::i_configConstructorArmV8(PUVM pUVM, PVM pVM, PCVMMR3VTABLE pVMM, Au
         hrc = pResMgr->assignMmioRegionAligned("pci-pio",    _64K, _64K, &GCPhysMmioStart,   &cbMmio, false /*fOnly32Bit*/); H();
         hrc = pResMgr->assignMmioRegion(       "pci-ecam",   16 * _1M,   &GCPhysPciMmioEcam, &cbPciMmioEcam);              H();
         hrc = pResMgr->assignMmio64Region(     "pci-mmio",   _2G,        &GCPhysPciMmio,     &cbPciMmio);                  H();
-        hrc = pResMgr->assignMmio32Region(     "pci-mmio32", _256M,      &GCPhysPciMmio32,   &cbPciMmio32);                H();
+        /*
+         * The 32-bit PCI MMIO window must have room for the VRAM BAR of the graphics device
+         * (a 32-bit BAR rounded up to the next power of two, i.e. 256MB for the maximum VRAM
+         * supported on ARM) plus the graphics register BAR and all the other 32-bit device
+         * BARs.  The MMIO hole below 4G is 512MB, with the top 64MB used for the platform
+         * devices (GIC, PCI ECAM, PCI I/O, TPM, GPIO, RTC, ITS and the platform descriptor),
+         * so hand the remainder to PCI.  With only 256MB here a VRAM size above 128MB makes
+         * the firmware's PCI resource allocation fail and the VM hang in the firmware.
+         */
+        hrc = pResMgr->assignMmio32Region(     "pci-mmio32", _512M - _64M, &GCPhysPciMmio32, &cbPciMmio32);               H();
 
         InsertConfigNode(pDevices, "pci-generic-ecam",  &pDev);
         InsertConfigNode(pDev,     "0",            &pInst);

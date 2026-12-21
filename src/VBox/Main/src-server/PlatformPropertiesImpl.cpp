@@ -910,6 +910,7 @@ bool PlatformProperties::s_isGraphicsControllerFeatureSupported(PlatformArchitec
  * Returns the [minimum, maximum] VRAM range and stride size for a given graphics controller.
  *
  * @returns HRESULT
+ * @param   enmArchitecture         Platform architecture to return values for.
  * @param   aGraphicsControllerType Graphics controller type to return values for.
  * @param   fAccelerate3DEnabled    whether 3D acceleration is enabled / disabled for the selected graphics controller.
  * @param   aMinMB                  Where to return the minimum VRAM (in MB).
@@ -917,7 +918,8 @@ bool PlatformProperties::s_isGraphicsControllerFeatureSupported(PlatformArchitec
  * @param   aStrideSizeMB           Where to return stride size (in MB). Optional, can be NULL.
  */
 /* static */
-HRESULT PlatformProperties::s_getSupportedVRAMRange(GraphicsControllerType_T aGraphicsControllerType, BOOL fAccelerate3DEnabled,
+HRESULT PlatformProperties::s_getSupportedVRAMRange(PlatformArchitecture_T enmArchitecture,
+                                                    GraphicsControllerType_T aGraphicsControllerType, BOOL fAccelerate3DEnabled,
                                                     ULONG *aMinMB, ULONG *aMaxMB, ULONG *aStrideSizeMB)
 {
     size_t cbMin;
@@ -972,6 +974,21 @@ HRESULT PlatformProperties::s_getSupportedVRAMRange(GraphicsControllerType_T aGr
     if (cbMax > SchemaDefs::MaxGuestVRAM)
         cbMax = SchemaDefs::MaxGuestVRAM;
 
+    /*
+     * On ARM the VRAM of the VMSVGA/VBoxSVGA devices is exposed as a 32-bit PCI
+     * BAR which has to fit into the 32-bit PCI MMIO window, together with the
+     * graphics register BAR and the BARs of the other devices.  The window is
+     * 448MB (see ConsoleImplConfigArmV8.cpp) and the BAR size is the VRAM size
+     * rounded up to the next power of two, so 256MB is the largest usable VRAM
+     * size.  Larger values make the firmware's PCI resource allocation fail and
+     * the VM hangs in the firmware before reaching the graphics device.
+     */
+    if (   enmArchitecture == PlatformArchitecture_ARM
+        && (   aGraphicsControllerType == GraphicsControllerType_VMSVGA
+            || aGraphicsControllerType == GraphicsControllerType_VBoxSVGA)
+        && cbMax > 256 /* MB */)
+        cbMax = 256; /* MB */
+
     *aMinMB = (ULONG)cbMin;
     *aMaxMB = (ULONG)cbMax;
     if (aStrideSizeMB)
@@ -983,8 +1000,8 @@ HRESULT PlatformProperties::s_getSupportedVRAMRange(GraphicsControllerType_T aGr
 HRESULT PlatformProperties::getSupportedVRAMRange(GraphicsControllerType_T aGraphicsControllerType, BOOL fAccelerate3DEnabled,
                                                   ULONG *aMinMB, ULONG *aMaxMB, ULONG *aStrideSizeMB)
 {
-    HRESULT hrc = PlatformProperties::s_getSupportedVRAMRange(aGraphicsControllerType, fAccelerate3DEnabled, aMinMB, aMaxMB,
-                                                              aStrideSizeMB);
+    HRESULT hrc = PlatformProperties::s_getSupportedVRAMRange(mPlatformArchitecture, aGraphicsControllerType,
+                                                              fAccelerate3DEnabled, aMinMB, aMaxMB, aStrideSizeMB);
     switch (hrc)
     {
         case VBOX_E_NOT_SUPPORTED:
