@@ -474,7 +474,15 @@ void UIMachineWindowNormal::showInNecessaryMode()
 
     /* Make sure this window is not minimized: */
     if (isMinimized())
+    {
+        /* The window could have been hidden while being minimized, e.g. when the
+         * guest disabled corresponding monitor. In that case hiding removed it
+         * from the taskbar, so bring it back there in minimized state, otherwise
+         * it can't be restored by the user anymore. */
+        if (!isVisible())
+            showMinimized();
         return;
+    }
 
     /* Show in normal mode: */
     show();
