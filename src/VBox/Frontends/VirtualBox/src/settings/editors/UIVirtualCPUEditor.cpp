@@ -61,7 +61,22 @@ int UIVirtualCPUEditor::maxVCPUCount() const
 void UIVirtualCPUEditor::setValue(int iValue)
 {
     if (m_pSlider)
+    {
+        /* Keep values exceeding the current host limit representable, e.g. when a VM
+         * configuration created on a host with more CPUs is edited here. Otherwise
+         * the value would be silently clamped and saved back with a lower count. */
+        if (iValue > (int)m_uMaxVCPUCount)
+        {
+            m_uMaxVCPUCount = (uint)iValue;
+            if (m_pSpinBox)
+                m_pSpinBox->setMaximum(m_uMaxVCPUCount);
+            m_pSlider->setMaximum(m_uMaxVCPUCount);
+            if (m_pLabelVCPUMax)
+                m_pLabelVCPUMax->setText(tr("%1 CPUs", "%1 is the maximum number of virtual CPUs")
+                                        .arg(m_uMaxVCPUCount));
+        }
         m_pSlider->setValue(iValue);
+    }
 }
 
 int UIVirtualCPUEditor::value() const
@@ -99,7 +114,7 @@ void UIVirtualCPUEditor::sltRetranslateUI()
     }
     if (m_pLabelVCPUMax)
     {
-        m_pLabelVCPUMax->setText(tr("%1 CPUs", "%1 is host cpu count * 2 for now").arg(m_uMaxVCPUCount));
+        m_pLabelVCPUMax->setText(tr("%1 CPUs", "%1 is the maximum number of virtual CPUs").arg(m_uMaxVCPUCount));
         m_pLabelVCPUMax->setToolTip(tr("Maximum number of virtual CPUs"));
     }
 }
@@ -136,9 +151,14 @@ void UIVirtualCPUEditor::prepare()
 {
     /* Prepare common variables: */
     const CSystemProperties comProperties = gpGlobalSession->virtualBox().GetSystemProperties();
-    const uint uHostCPUs = gpGlobalSession->host().GetProcessorOnlineCoreCount();
+    /* The number of physical cores and the number of logical CPUs of the host.  The
+     * latter is the real upper limit for the VCPU count, since every VCPU occupies
+     * one logical CPU.  Note that "2 * cores" is not the logical CPU count on CPUs
+     * with heterogeneous cores (e.g. Intel big.LITTLE) or without SMT. */
+    const uint uHostCores = gpGlobalSession->host().GetProcessorOnlineCoreCount();
+    const uint uHostCPUs = gpGlobalSession->host().GetProcessorOnlineCount();
     m_uMinVCPUCount = comProperties.GetMinGuestCPUCount();
-    m_uMaxVCPUCount = qMin(2 * uHostCPUs, (uint)comProperties.GetMaxGuestCPUCount());
+    m_uMaxVCPUCount = qMin(uHostCPUs, (uint)comProperties.GetMaxGuestCPUCount());
 
     /* Create main layout: */
     m_pLayout = new QGridLayout(this);
@@ -170,8 +190,8 @@ void UIVirtualCPUEditor::prepare()
                 m_pSlider->setPageStep(1);
                 m_pSlider->setSingleStep(1);
                 m_pSlider->setTickInterval(1);
-                m_pSlider->setOptimalHint(1, uHostCPUs);
-                m_pSlider->setWarningHint(uHostCPUs, m_uMaxVCPUCount);
+                m_pSlider->setOptimalHint(1, qMin(uHostCores, m_uMaxVCPUCount));
+                m_pSlider->setWarningHint(qMin(uHostCores, m_uMaxVCPUCount), m_uMaxVCPUCount);
                 connect(m_pSlider, &QIAdvancedSlider::valueChanged,
                         this, &UIVirtualCPUEditor::sltHandleSliderChange);
                 pSliderLayout->addWidget(m_pSlider);
