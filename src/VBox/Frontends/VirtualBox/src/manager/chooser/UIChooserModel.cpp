@@ -1011,7 +1011,12 @@ void UIChooserModel::setCurrentMachineItem(const QUuid &uId)
 
     /* Select item if exists: */
     if (pItem)
+    {
+        /* Make sure item is visible, i.e. all its parent groups are opened,
+         * otherwise it is not present in the navigation list and can't be selected: */
+        pItem->makeSureItsVisible();
         setSelectedItem(pItem);
+    }
 }
 
 void UIChooserModel::setCurrentDragObject(QDrag *pDragObject)
