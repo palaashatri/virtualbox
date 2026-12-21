@@ -7224,8 +7224,15 @@ static DECLCALLBACK(int) nvmeR3Construct(PPDMDEVINS pDevIns, int iInstance, PCFG
         return PDMDEV_SET_ERROR(pDevIns, rc,
                                 N_("NVMe configuration error: failed to read \"CompletionQueuesWaitersMax\" as integer"));
 
+    /*
+     * The default serial number includes the controller instance so that guest
+     * software can tell multiple NVMe controllers within the same VM apart.
+     * The model number is intentionally the same for all instances.
+     */
+    char szSerialNumberDef[NVME_SERIAL_NUMBER_LENGTH + 1];
+    RTStrPrintf(szSerialNumberDef, sizeof(szSerialNumberDef), "%s-%u", NVME_SERIAL_NUMBER_DEF, iInstance);
     rc = pHlp->pfnCFGMQueryStringDef(pCfg, "SerialNumber", pThis->szSerialNumber, sizeof(pThis->szSerialNumber),
-                              NVME_SERIAL_NUMBER_DEF);
+                              szSerialNumberDef);
     if (RT_FAILURE(rc))
     {
         if (rc == VERR_CFGM_NOT_ENOUGH_SPACE)
