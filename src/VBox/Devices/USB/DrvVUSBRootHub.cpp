@@ -1060,14 +1060,32 @@ static DECLCALLBACK(void) vusbRhCancelAllUrbs(PVUSBIROOTHUBCONNECTOR pInterface)
 {
     PVUSBROOTHUB pThis = VUSBIROOTHUBCONNECTOR_2_VUSBROOTHUB(pInterface);
 
+    /*
+     * Collect the devices with a reference each and drop the device lock again
+     * before executing on the I/O threads.  The cancel worker completes URBs,
+     * and the completion path may process a frame which submits new URBs and
+     * thus needs the device lock.  Holding it while waiting for the I/O thread
+     * would deadlock.
+     */
+    PVUSBDEV apDevs[VUSB_DEVICES_MAX];
+    unsigned cDevs = 0;
     RTCritSectEnter(&pThis->CritSectDevices);
     for (unsigned i = 0; i < RT_ELEMENTS(pThis->apDevByPort); i++)
     {
         PVUSBDEV pDev = pThis->apDevByPort[i];
         if (pDev)
-            vusbDevIoThreadExecSync(pDev, (PFNRT)vusbRhCancelAllUrbsWorker, 1, pDev);
+        {
+            vusbDevRetain(pDev, "vusbRhCancelAllUrbs");
+            apDevs[cDevs++] = pDev;
+        }
     }
     RTCritSectLeave(&pThis->CritSectDevices);
+
+    for (unsigned i = 0; i < cDevs; i++)
+    {
+        vusbDevIoThreadExecSync(apDevs[i], (PFNRT)vusbRhCancelAllUrbsWorker, 1, apDevs[i]);
+        vusbDevRelease(apDevs[i], "vusbRhCancelAllUrbs");
+    }
 }
 
 /**

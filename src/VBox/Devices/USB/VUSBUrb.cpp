@@ -195,7 +195,9 @@ static void vusbMsgCompletion(PVUSBURB pUrb)
         pExtra->fOk = true;
     else
         pExtra->fOk = false;
-    pExtra->cbLeft = pUrb->cbData - sizeof(VUSBSETUP);
+    /* Backends don't always include the setup packet size on failures, so don't
+     * let this underflow into a huge "bytes left" value. */
+    pExtra->cbLeft = pUrb->cbData >= sizeof(VUSBSETUP) ? pUrb->cbData - sizeof(VUSBSETUP) : 0;
 
     /*
      * Complete the original URB.

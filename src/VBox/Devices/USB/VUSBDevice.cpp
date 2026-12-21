@@ -1395,10 +1395,14 @@ static void vusbDevResetDone(PVUSBDEV pDev, int rc, PFNVUSBRESETDONE pfnDone, vo
 
     /*
      * Switch to the default state.
+     *
+     * Note! Keep the device in the RESET state while cleaning up the pipes,
+     *       because the URB I/O thread only stops reaping URBs (and thus
+     *       touching the pipe state) while the device is resetting.
      */
-    vusbDevSetState(pDev, VUSB_DEVICE_STATE_DEFAULT);
     pDev->u16Status = 0;
     vusbDevDoSelectConfig(pDev, &g_Config0);
+    vusbDevSetState(pDev, VUSB_DEVICE_STATE_DEFAULT);
     vusbDevSetAddress(pDev, VUSB_DEFAULT_ADDRESS);
     if (pfnDone)
         pfnDone(&pDev->IDevice, pDev->i16Port, rc, pvUser);
