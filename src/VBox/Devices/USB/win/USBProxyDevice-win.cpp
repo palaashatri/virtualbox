@@ -478,30 +478,42 @@ static DECLCALLBACK(int) usbProxyWinUrbQueue(PUSBPROXYDEV pProxyDev, PVUSBURB pU
         pQUrbWin->urbwin.flags = USBSUP_FLAG_SHORT_OK;
 
     int rc = VINF_SUCCESS;
+    /* Note! CreateEvent returns NULL on failure, not INVALID_HANDLE_VALUE.  A NULL
+     *       handle must never end up in the reaper's wait array as that makes
+     *       WaitForMultipleObjects fail and leaves the URB unreaped forever. */
     pQUrbWin->overlapped.hEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
-    if (pQUrbWin->overlapped.hEvent != INVALID_HANDLE_VALUE)
+    if (pQUrbWin->overlapped.hEvent)
     {
         pUrb->Dev.pvPrivate = pQUrbWin;
 
-        if (   DeviceIoControl(pPriv->hDev, SUPUSB_IOCTL_SEND_URB,
-                               &pQUrbWin->urbwin, sizeof(pQUrbWin->urbwin),
-                               &pQUrbWin->urbwin, sizeof(pQUrbWin->urbwin),
-                               &pQUrbWin->cbReturned, &pQUrbWin->overlapped)
-            || GetLastError() == ERROR_IO_PENDING)
+        /*
+         * Serialize the capacity check, the submission and the queue insertion.
+         * Otherwise two EMTs could both find room for one more URB and overflow
+         * the pending array, which in turn makes the reaper wait on too many
+         * handles and never recover.  The submission is asynchronous, so the
+         * lock is held only briefly and can't deadlock with the reaper.
+         */
+        RTCritSectEnter(&pPriv->CritSect);
+        unsigned j = pPriv->cPendingUrbs;
+        if (   j < RT_ELEMENTS(pPriv->aPendingUrbs)
+            && j + pPriv->cQueuedUrbs < MAXIMUM_WAIT_OBJECTS - 1)
         {
-            /* insert into the queue */
-            RTCritSectEnter(&pPriv->CritSect);
-            unsigned j = pPriv->cPendingUrbs;
-            Assert(j < RT_ELEMENTS(pPriv->aPendingUrbs));
-            pPriv->aPendingUrbs[j] = pQUrbWin;
-            pPriv->cPendingUrbs++;
-            RTCritSectLeave(&pPriv->CritSect);
-            SetEvent(pPriv->hEventWakeup);
-            return VINF_SUCCESS;
-        }
-        else
-        {
+            if (   DeviceIoControl(pPriv->hDev, SUPUSB_IOCTL_SEND_URB,
+                                   &pQUrbWin->urbwin, sizeof(pQUrbWin->urbwin),
+                                   &pQUrbWin->urbwin, sizeof(pQUrbWin->urbwin),
+                                   &pQUrbWin->cbReturned, &pQUrbWin->overlapped)
+                || GetLastError() == ERROR_IO_PENDING)
+            {
+                /* insert into the queue */
+                pPriv->aPendingUrbs[j] = pQUrbWin;
+                pPriv->cPendingUrbs++;
+                RTCritSectLeave(&pPriv->CritSect);
+                SetEvent(pPriv->hEventWakeup);
+                return VINF_SUCCESS;
+            }
+
             DWORD dwErr = GetLastError();
+            RTCritSectLeave(&pPriv->CritSect);
             if (   dwErr == ERROR_INVALID_HANDLE_STATE
                 || dwErr == ERROR_BAD_COMMAND)
             {
@@ -511,17 +523,23 @@ static DECLCALLBACK(int) usbProxyWinUrbQueue(PUSBPROXYDEV pProxyDev, PVUSBURB pU
             else
                 AssertMsgFailed(("dwErr=%X urbwin.error=%d (submit urb)\n", dwErr, pQUrbWin->urbwin.error));
             rc = RTErrConvertFromWin32(dwErr);
-            CloseHandle(pQUrbWin->overlapped.hEvent);
-            pQUrbWin->overlapped.hEvent = INVALID_HANDLE_VALUE;
         }
+        else
+        {
+            RTCritSectLeave(&pPriv->CritSect);
+            rc = VERR_OUT_OF_RESOURCES;
+        }
+
+        CloseHandle(pQUrbWin->overlapped.hEvent);
+        pQUrbWin->overlapped.hEvent = INVALID_HANDLE_VALUE;
+        pUrb->Dev.pvPrivate = NULL;
     }
-#ifdef DEBUG_misha
     else
     {
-        AssertMsgFailed(("FAILED!!, hEvent(0x%p)\n", pQUrbWin->overlapped.hEvent));
+        AssertMsgFailed(("CreateEvent failed\n"));
+        pQUrbWin->overlapped.hEvent = INVALID_HANDLE_VALUE;
         rc = VERR_NO_MEMORY;
     }
-#endif
 
     Assert(pQUrbWin->overlapped.hEvent == INVALID_HANDLE_VALUE);
     RTMemFree(pQUrbWin);
@@ -608,7 +626,8 @@ again:
             if (!pv)
             {
                 AssertMsgFailed(("RTMemRealloc failed for paHandles[%d]", cNewMax));
-                //break;
+                RTCritSectLeave(&pPriv->CritSect);
+                return NULL;
             }
             pPriv->paHandles = (PHANDLE)pv;
 
@@ -616,7 +635,8 @@ again:
             if (!pv)
             {
                 AssertMsgFailed(("RTMemRealloc failed for paQueuedUrbs[%d]", cNewMax));
-                //break;
+                RTCritSectLeave(&pPriv->CritSect);
+                return NULL;
             }
             pPriv->paQueuedUrbs = (PQUEUED_URB *)pv;
             pPriv->cAllocatedUrbs = cNewMax;
