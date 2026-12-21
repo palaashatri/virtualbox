@@ -888,6 +888,23 @@ int main()
     RTTEST_CHECK_MSG(hTest, rc == VERR_SHCLPB_NO_DATA,
                      (hTest, "Returned %Rrc instead of VERR_SHCLPB_NO_DATA\n",
                       rc));
+
+    /*
+     * A read which fails before it was handed to X11 must not leave the X11 busy flag set,
+     * otherwise all subsequent reads keep failing with VERR_TRY_AGAIN.
+     */
+    RTTestSub(hTest, "X11 busy flag after a failed read");
+    tstClipSetSelectionValues("UTF8_STRING", XA_STRING, "hello world", sizeof("hello world"), 8);
+    tstClipSendTargetUpdate(&X11Ctx);
+    /* HTML is not offered by the selection above, so this read fails before it starts. */
+    rc = ShClX11ReadDataFromX11(&X11Ctx, &g_EventSource, g_msTimeout, VBOX_SHCL_FMT_HTML, abBuf, sizeof(abBuf), &cbActual);
+    RTTEST_CHECK_MSG(hTest, rc == VERR_SHCLPB_NO_DATA,
+                     (hTest, "Returned %Rrc instead of VERR_SHCLPB_NO_DATA for an unavailable format\n", rc));
+    /* The next read must not be rejected because of a stale busy flag. */
+    rc = ShClX11ReadDataFromX11(&X11Ctx, &g_EventSource, g_msTimeout, VBOX_SHCL_FMT_UNICODETEXT, abBuf, sizeof(abBuf), &cbActual);
+    RTTEST_CHECK_MSG(hTest, rc == VINF_SUCCESS,
+                     (hTest, "Returned %Rrc instead of VINF_SUCCESS after a failed read\n", rc));
+
     /*
      * Targets failure from X11
      */
