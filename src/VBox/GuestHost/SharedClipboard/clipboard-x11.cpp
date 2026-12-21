@@ -2944,13 +2944,14 @@ static void ShClX11ReadDataFromX11Worker(void *pvUserData, void * /* interval */
 
 #ifdef VBOX_WITH_SHARED_CLIPBOARD_XT_BUSY
     const bool fXtBusy = clipGetXtBusy(pCtx);
-    clipSetXtBusy(pCtx, true);
     if (fXtBusy)
     {
         /* If the clipboard is busy just fend off the request. */
         rc = VERR_TRY_AGAIN;
     }
     else
+    {
+        clipSetXtBusy(pCtx, true);
 #endif
     if (pReq->Read.uFmtVBox & VBOX_SHCL_FMT_UNICODETEXT)
     {
@@ -2991,12 +2992,20 @@ static void ShClX11ReadDataFromX11Worker(void *pvUserData, void * /* interval */
     }
 #endif
     else
-    {
-#ifdef VBOX_WITH_SHARED_CLIPBOARD_XT_BUSY
-        clipSetXtBusy(pCtx, false);
-#endif
         rc = VERR_NOT_IMPLEMENTED;
+
+#ifdef VBOX_WITH_SHARED_CLIPBOARD_XT_BUSY
+        /*
+         * If the request could not even be handed to X11 -- for example because
+         * the requested format is not available on the current selection -- release
+         * the busy flag again here.  Otherwise all subsequent reads would keep
+         * failing with VERR_TRY_AGAIN.  A request which was handed to X11 is
+         * released by clipConvertDataFromX11Worker() when the conversion finished.
+         */
+        if (RT_FAILURE(rc))
+            clipSetXtBusy(pCtx, false);
     }
+#endif
 
     /* If the above stuff fails, make sure to let the waiters know.
      *
