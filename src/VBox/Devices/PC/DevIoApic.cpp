@@ -737,6 +737,31 @@ DECLINLINE(uint32_t) ioapicGetRedirTableEntry(PCIOAPIC pThis, uint32_t uIndex)
 
 
 /**
+ * Combines a guest write to the low or high half of a redirection table entry
+ * with the current entry, preserving the bits the guest cannot write.
+ *
+ * @returns The combined redirection table entry.
+ * @param   u64Rte          The current redirection table entry.
+ * @param   uIndex          The index value of the write.
+ * @param   uValue          The value the guest wrote.
+ * @param   u64WriteMask    The valid write mask of the redirection table entry.
+ */
+DECLINLINE(uint64_t) ioapicCombineRte(uint64_t u64Rte, uint32_t uIndex, uint32_t uValue, uint64_t u64WriteMask)
+{
+    if (!(uIndex & 1))
+    {
+        uint32_t const u32RtePreserveLo = RT_LO_U32(u64Rte) & ~RT_LO_U32(u64WriteMask);
+        uint32_t const u32RteNewLo      = (uValue & RT_LO_U32(u64WriteMask)) | u32RtePreserveLo;
+        return (u64Rte & UINT64_C(0xffffffff00000000)) | u32RteNewLo;
+    }
+
+    uint32_t const u32RtePreserveHi = RT_HI_U32(u64Rte) & ~RT_HI_U32(u64WriteMask);
+    uint32_t const u32RteNewHi      = (uValue & RT_HI_U32(u64WriteMask)) | u32RtePreserveHi;
+    return ((uint64_t)u32RteNewHi << 32) | RT_LO_U32(u64Rte);
+}
+
+
+/**
  * Sets the redirection table entry.
  *
  * @returns Strict VBox status code (VINF_IOM_R3_MMIO_WRITE / VINF_SUCCESS).
@@ -764,22 +789,8 @@ static VBOXSTRICTRC ioapicSetRedirTableEntry(PPDMDEVINS pDevIns, PIOAPIC pThis, 
          * We need to preserve the read-only bits as it can have dire consequences
          * otherwise, see @bugref{8386#c24}.
          */
-        uint64_t const u64Rte = pThis->au64RedirTable[idxRte];
-        uint64_t u64RteNew = 0;
-        if (!(uIndex & 1))
-        {
-            uint32_t const u32RtePreserveLo = RT_LO_U32(u64Rte) & ~RT_LO_U32(pThis->u64RteWriteMask);
-            uint32_t const u32RteNewLo      = (uValue & RT_LO_U32(pThis->u64RteWriteMask)) | u32RtePreserveLo;
-            uint64_t const u64RteHi         = u64Rte & UINT64_C(0xffffffff00000000);
-            u64RteNew                       = u64RteHi | u32RteNewLo;
-        }
-        else
-        {
-            uint32_t const u32RtePreserveHi = RT_HI_U32(u64Rte) & ~RT_HI_U32(pThis->u64RteWriteMask);
-            uint32_t const u32RteLo         = RT_LO_U32(u64Rte);
-            uint64_t const u64RteNewHi      = ((uint64_t)((uValue & RT_HI_U32(pThis->u64RteWriteMask)) | u32RtePreserveHi) << 32);
-            u64RteNew                       = u64RteNewHi | u32RteLo;
-        }
+        uint64_t const u64Rte    = pThis->au64RedirTable[idxRte];
+        uint64_t const u64RteNew = ioapicCombineRte(u64Rte, uIndex, uValue, pThis->u64RteWriteMask);
 
         LogFlow(("IOAPIC: ioapicSetRedirTableEntry: uIndex=%#RX32 idxRte=%u uValue=%#RX32\n", uIndex, idxRte, uValue));
 
@@ -820,8 +831,15 @@ static VBOXSTRICTRC ioapicSetRedirTableEntry(PPDMDEVINS pDevIns, PIOAPIC pThis, 
                 return rc;
         }
 
-        /* Update our copy now. */
-        pThis->au64RedirTable[idxRte] = u64RteNew;
+        /*
+         * Update our copy now, but recompute it from the entry as it is now:
+         * the lock may have been dropped above and the read-only bits (remote
+         * IRR and delivery status) are changed under it by interrupt delivery
+         * and EOI.  Storing the value computed before would undo those changes
+         * and could either lose an EOI or deliver an interrupt twice.
+         */
+        pThis->au64RedirTable[idxRte] = ioapicCombineRte(pThis->au64RedirTable[idxRte], uIndex, uValue,
+                                                        pThis->u64RteWriteMask);
 
         /*
          * Signal the next pending interrupt for this RTE.
@@ -1543,6 +1561,35 @@ static DECLCALLBACK(int) ioapicR3LoadExec(PPDMDEVINS pDevIns, PSSMHANDLE pSSM, u
     if (uVersion > IOAPIC_SAVED_STATE_VERSION_NO_FLIPFLOP_MAP)
         for (uint8_t idx = 0; idx < RT_ELEMENTS(pThis->bmFlipFlop); idx++)
             pHlp->pfnSSMGetU64(pSSM, &pThis->bmFlipFlop[idx]);
+
+    /*
+     * Tell the APIC about the level-triggered entries we loaded.
+     *
+     * The APIC derives the EOI exit bitmap (for VT-x with virtual interrupt
+     * delivery) and KVM's MSI routes from these notifications, which normally
+     * happen only when the guest writes a redirection table entry.  Without
+     * this, a restored VM would not exit on EOI: the remote IRR bit of a
+     * level-triggered entry would never be cleared after its first interrupt
+     * and all further interrupts of that pin would be suppressed.
+     */
+    int rc = pHlp->pfnSSMHandleGetStatus(pSSM);
+    AssertRCReturn(rc, rc);
+
+    PIOAPICCC pThisCC = PDMDEVINS_2_DATA_CC(pDevIns, PIOAPICCC);
+    for (uint8_t idxRte = 0; idxRte < RT_ELEMENTS(pThis->au64RedirTable); idxRte++)
+    {
+        uint64_t const u64Rte = pThis->au64RedirTable[idxRte];
+        if (IOAPIC_RTE_GET_TRIGGER_MODE(u64Rte) == IOAPIC_RTE_TRIGGER_MODE_LEVEL)
+        {
+            rc = pThisCC->pIoApicHlp->pfnRteChanged(pDevIns, idxRte,
+                                                   IOAPIC_RTE_GET_DEST(u64Rte),
+                                                   IOAPIC_RTE_GET_DEST_MODE(u64Rte),
+                                                   IOAPIC_RTE_GET_DELIVERY_MODE(u64Rte),
+                                                   IOAPIC_RTE_GET_VECTOR(u64Rte),
+                                                   IOAPIC_RTE_GET_TRIGGER_MODE(u64Rte));
+            AssertLogRelRCReturn(rc, rc);
+        }
+    }
 
     return VINF_SUCCESS;
 }
