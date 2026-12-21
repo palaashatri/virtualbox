@@ -55,7 +55,6 @@
 #include "VBoxUSBFilterMgr.h"
 #include <VBox/usblib.h>
 #include <devguid.h>
-#include <devpkey.h>
 
 
 /* We should be including ntifs.h but that's not as easy as it sounds. */
@@ -127,7 +126,6 @@ typedef struct VBOXUSBFLT_DEVICE
     char            szSerial[MAX_USB_SERIAL_STRING];
     char            szMfgName[MAX_USB_SERIAL_STRING];
     char            szProduct[MAX_USB_SERIAL_STRING];
-    WCHAR           szLocationPath[768];
 #if 0
     char            szDrvKeyName[512];
     BOOLEAN         fHighSpeed;
@@ -548,9 +546,6 @@ static NTSTATUS vboxUsbFltDevPopulate(PVBOXUSBFLT_DEVICE pDevice, PDEVICE_OBJECT
     NTSTATUS                Status;
     USB_TOPOLOGY_ADDRESS    TopoAddr;
     PUSB_DEVICE_DESCRIPTOR  pDevDr = 0;
-    ULONG                   ulResultLen;
-    DEVPROPTYPE             type;
-    WCHAR                   wchPropBuf[256];
     uint16_t                port;
     bool                    rc;
 
@@ -574,45 +569,66 @@ static NTSTATUS vboxUsbFltDevPopulate(PVBOXUSBFLT_DEVICE pDevice, PDEVICE_OBJECT
             uint16_t    vid, pid, rev;
             uint8_t     cls, sub, prt;
 
-            WARN(("getting device descriptor failed, Status (0x%x); falling back to IoGetDeviceProperty", Status));
+            WARN(("getting device descriptor failed, Status (0x%x); falling back to hub config info", Status));
 
-            /* Try falling back to IoGetDevicePropertyData. */
-            Status = IoGetDevicePropertyData(pDo, &DEVPKEY_Device_HardwareIds, LOCALE_NEUTRAL, 0, sizeof(wchPropBuf), wchPropBuf, &ulResultLen, &type);
+            /*
+             * Ask the hub driver for the PnP IDs rather than using IoGetDevicePropertyData():
+             * the device object we were called with is not guaranteed to be a PnP-initialized
+             * PDO (it can be a PDO which was just returned in BusRelations and not yet
+             * initialized by PnP, or one which is already being torn down), and passing such a
+             * device object to IoGetDevicePropertyData() bugchecks the host with 0xCA
+             * (PNP_DETECTED_FATAL_ERROR, invalid PDO). The hub IOCTL has no such restriction
+             * and also works when entered from the PnP IRP processing path.
+             * See github issues 927 and 958.
+             */
+            HUB_DEVICE_CONFIG_INFO HubInfo;
+            memset(&HubInfo, 0, sizeof(HubInfo));
+            HubInfo.Version = 1;
+            HubInfo.Length  = (ULONG)sizeof(HubInfo);
+
+            Status = VBoxUsbToolIoInternalCtlSendSync(pDo, IOCTL_INTERNAL_USB_GET_DEVICE_CONFIG_INFO, &HubInfo, NULL);
             if (!NT_SUCCESS(Status))
             {
-                /* This just isn't our day. We have no idea what the device is. */
-                WARN(("IoGetDevicePropertyData failed for DEVPKEY_Device_HardwareIds, Status (0x%x)", Status));
-                break;
-            }
-            rc = vboxUsbParseHardwareID(wchPropBuf, &vid, &pid, &rev);
-            if (!rc)
-            {
-                /* This *really* should not happen. */
-                WARN(("Failed to parse Hardware ID"));
+                WARN(("IOCTL_INTERNAL_USB_GET_DEVICE_CONFIG_INFO failed, Status (0x%x)", Status));
                 break;
             }
 
-            /* Now grab the Compatible IDs to get the class/subclass/protocol. */
-            Status = IoGetDevicePropertyData(pDo, &DEVPKEY_Device_CompatibleIds, LOCALE_NEUTRAL, 0, sizeof(wchPropBuf), wchPropBuf, &ulResultLen, &type);
-            if (!NT_SUCCESS(Status))
+            vid = pid = rev = 0xFFFF;
+            cls = sub = prt = 0xFF;
+            rc = HubInfo.HardwareIds.Buffer
+              && vboxUsbParseHardwareID(HubInfo.HardwareIds.Buffer, &vid, &pid, &rev);
+            if (rc)
             {
-                /* We really kind of need these. */
-                WARN(("IoGetDevicePropertyData failed for DEVPKEY_Device_CompatibleIds, Status (0x%x)", Status));
-                break;
+                /* The Compatible ID the hub gives is not always the same as what the PnP Manager
+                 * uses (thanks, Microsoft). It might look like "USB\DevClass_00&SubClass_00&Prot_00"
+                 * or like "USB\USB30_HUB". In such cases the class/subclass/protocol is simply
+                 * unavailable, which is not fatal since it is ignored for matching when
+                 * fInferredDesc is set.
+                 */
+                if (HubInfo.CompatibleIds.Buffer)
+                    vboxUsbParseCompatibleIDs(HubInfo.CompatibleIds.Buffer, &cls, &sub, &prt);
+                else
+                    WARN(("no compatible IDs from the hub"));
             }
-            rc = vboxUsbParseCompatibleIDs(wchPropBuf, &cls, &sub, &prt);
-            if (!rc)
-            {
-                /* This *really* should not happen. */
+            else
                 WARN(("Failed to parse Hardware ID"));
+
+            /* The hub driver allocated the strings, so we have to free them. */
+            if (HubInfo.HardwareIds.Buffer)
+                ExFreePool(HubInfo.HardwareIds.Buffer);
+            if (HubInfo.CompatibleIds.Buffer)
+                ExFreePool(HubInfo.CompatibleIds.Buffer);
+            if (HubInfo.DeviceDescription.Buffer)
+                ExFreePool(HubInfo.DeviceDescription.Buffer);
+
+            if (!rc)
                 break;
-            }
 
             LOG(("Parsed HardwareID: vid=%04X, pid=%04X, rev=%04X, class=%02X, subcls=%02X, prot=%02X", vid, pid, rev, cls, sub, prt));
             if (vid == 0xFFFF || pid == 0xFFFF)
                 break;
 
-            LOG(("Successfully fell back to IoGetDeviceProperty result"));
+            LOG(("Successfully fell back to hub config info"));
             pDevDr->idVendor  = vid;
             pDevDr->idProduct = pid;
             pDevDr->bcdDevice = rev;
@@ -626,74 +642,15 @@ static NTSTATUS vboxUsbFltDevPopulate(PVBOXUSBFLT_DEVICE pDevice, PDEVICE_OBJECT
             pDevice->fInferredDesc = true;
         }
 
-        /* Query the location path. The path is purely a function of the physical device location
-         * and does not change if the device changes, and also does not change depending on
-         * whether the device is captured or not.
-         * NB: We ignore any additional strings and only look at the first one.
+        /* The location path is deliberately not queried here. IoGetDevicePropertyData() requires
+         * a PnP-initialized PDO, but the device object we are called with is not guaranteed to
+         * be one: it can be a PDO which was just returned by a hub in BusRelations and not yet
+         * initialized by PnP, or a PDO which is already being torn down. Passing such a device
+         * object to IoGetDevicePropertyData() bugchecks the host with 0xCA
+         * (PNP_DETECTED_FATAL_ERROR, invalid PDO). The location path was only used for logging;
+         * the port number is obtained via IOCTL_INTERNAL_USB_GET_TOPOLOGY_ADDRESS below.
+         * See github issues 927 and 958.
          */
-        Status = IoGetDevicePropertyData(pDo, &DEVPKEY_Device_LocationPaths, LOCALE_NEUTRAL, 0, sizeof(pDevice->szLocationPath), pDevice->szLocationPath, &ulResultLen, &type);
-        if (!NT_SUCCESS(Status))
-        {
-            /* We do need this, but not critically. On Windows 7, we may get STATUS_OBJECT_NAME_NOT_FOUND. */
-            WARN(("IoGetDevicePropertyData failed for DEVPKEY_Device_LocationPaths, Status (0x%x)", Status));
-        }
-        else
-        {
-            LOG_STRW(pDevice->szLocationPath);
-        }
-
-        // Disabled, but could be used as a fallback instead of IoGetDevicePropertyData; it should work even
-        // when this code is entered from the PnP IRP processing path.
-#if 0
-        {
-            HUB_DEVICE_CONFIG_INFO  HubInfo;
-
-            memset(&HubInfo, 0, sizeof(HubInfo));
-            HubInfo.Version = 1;
-            HubInfo.Length  = sizeof(HubInfo);
-
-            NTSTATUS Status = VBoxUsbToolIoInternalCtlSendSync(pDo, IOCTL_INTERNAL_USB_GET_DEVICE_CONFIG_INFO, &HubInfo, NULL);
-            ASSERT_WARN(Status == STATUS_SUCCESS, ("GET_DEVICE_CONFIG_INFO for PDO(0x%p) failed Status(0x%x)", pDo, Status));
-            LOG(("Querying hub device config info for PDO(0x%p) done with Status(0x%x)", pDo, Status));
-
-            if (Status == STATUS_SUCCESS)
-            {
-                uint16_t    vid, pid, rev;
-                uint8_t     cls, sub, prt;
-
-                LOG(("Hub flags: %X\n", HubInfo.HubFlags));
-                LOG_STRW(HubInfo.HardwareIds.Buffer);
-                LOG_STRW(HubInfo.CompatibleIds.Buffer);
-                if (HubInfo.DeviceDescription.Buffer)
-                    LOG_STRW(HubInfo.DeviceDescription.Buffer);
-
-                rc = vboxUsbParseHardwareID(HubInfo.HardwareIds.Buffer, &pid, &vid, &rev);
-                if (!rc)
-                {
-                    /* This *really* should not happen. */
-                    WARN(("Failed to parse Hardware ID"));
-                }
-
-                /* The CompatibleID the IOCTL gives is not always the same as what the PnP Manager uses
-                 * (thanks, Microsoft). It might look like "USB\DevClass_00&SubClass_00&Prot_00" or like
-                 * "USB\USB30_HUB". In such cases, we must consider the class/subclass/protocol
-                 * information simply unavailable.
-                 */
-                rc = vboxUsbParseCompatibleIDs(HubInfo.CompatibleIds.Buffer, &cls, &sub, &prt);
-                if (!rc)
-                {
-                    /* This is unfortunate but not fatal. */
-                    WARN(("Failed to parse Compatible ID"));
-                }
-                LOG(("Parsed HardwareID from IOCTL: vid=%04X, pid=%04X, rev=%04X, class=%02X, subcls=%02X, prot=%02X", vid, pid, rev, cls, sub, prt));
-
-                ExFreePool(HubInfo.HardwareIds.Buffer);
-                ExFreePool(HubInfo.CompatibleIds.Buffer);
-                if (HubInfo.DeviceDescription.Buffer)
-                    ExFreePool(HubInfo.DeviceDescription.Buffer);
-            }
-        }
-#endif
 
         /* Query the topology address from the hub driver. This is not trivial to translate to the location
          * path, but at least we can get the port number this way.
