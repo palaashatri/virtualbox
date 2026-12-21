@@ -75,8 +75,12 @@ void UINotificationModel::revokeObject(const QUuid &uId)
     m_ids.removeAll(uId);
     /* Notify listeners before object is deleted: */
     emit sigItemRemoved(uId);
-    /* Delete object itself finally: */
-    delete m_objects.take(uId);
+    /* Delete object itself finally. This can be called from one of the object's
+     * own signal handlers (sigAboutToClose), so destroy it asynchronously to make
+     * sure it isn't deleted while it is still being used by the signal machinery. */
+    UINotificationObject *pObject = m_objects.take(uId);
+    if (pObject)
+        pObject->deleteLater();
 }
 
 bool UINotificationModel::hasObject(const QUuid &uId) const
@@ -125,8 +129,10 @@ void UINotificationModel::sltHandleAboutToClose(bool fDismiss)
 
     /* Revoke it from internal storage: */
     const QUuid uId = m_objects.key(pSender);
-    AssertReturnVoid(!uId.isNull());
-    revokeObject(uId);
+    /* The object might have been revoked already if close() was re-entered before
+     * this signal was emitted a second time, so just ignore that case: */
+    if (!uId.isNull())
+        revokeObject(uId);
 }
 
 void UINotificationModel::sltDetachCOM()
@@ -142,9 +148,15 @@ void UINotificationModel::prepare()
 
 void UINotificationModel::cleanup()
 {
-    /* Wipe out all the objects: */
-    foreach (const QUuid &uId, m_ids)
-        revokeObject(uId);
+    /* Wipe out all the objects. Don't go through revokeObject() here, its
+     * deleteLater() request may never be processed while shutting down. */
+    const QList<QUuid> ids = m_ids;
+    foreach (const QUuid &uId, ids)
+    {
+        m_ids.removeAll(uId);
+        emit sigItemRemoved(uId);
+        delete m_objects.take(uId);
+    }
     m_objects.clear();
     m_ids.clear();
 }
