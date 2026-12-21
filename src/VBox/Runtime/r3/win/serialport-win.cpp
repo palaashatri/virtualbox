@@ -1024,19 +1024,40 @@ RTDECL(int) RTSerialPortChgStatusLines(RTSERIALPORT hSerialPort, uint32_t fClear
     AssertReturn(pThis->u32Magic == RTSERIALPORT_MAGIC, VERR_INVALID_HANDLE);
     RT_STACK_CHECK_RET_ADDR();
 
+    /*
+     * Keep the cached DCB in sync with the lines: RTSerialPortCfgSet() re-applies
+     * fDtrControl and fRtsControl through SetCommState() on every baud rate or line
+     * format change, which would otherwise drop DTR and RTS.
+     */
     BOOL fSucc = TRUE;
     if (fSet & RTSERIALPORT_CHG_STS_LINES_F_DTR)
+    {
         fSucc = EscapeCommFunction(pThis->hDev, SETDTR);
+        if (fSucc)
+            pThis->PortCfg.fDtrControl = DTR_CONTROL_ENABLE;
+    }
     if (   fSucc
         && (fSet & RTSERIALPORT_CHG_STS_LINES_F_RTS))
+    {
         fSucc = EscapeCommFunction(pThis->hDev, SETRTS);
+        if (fSucc)
+            pThis->PortCfg.fRtsControl = RTS_CONTROL_ENABLE;
+    }
 
     if (   fSucc
         && (fClear & RTSERIALPORT_CHG_STS_LINES_F_DTR))
+    {
         fSucc = EscapeCommFunction(pThis->hDev, CLRDTR);
+        if (fSucc)
+            pThis->PortCfg.fDtrControl = DTR_CONTROL_DISABLE;
+    }
     if (   fSucc
         && (fClear & RTSERIALPORT_CHG_STS_LINES_F_RTS))
+    {
         fSucc = EscapeCommFunction(pThis->hDev, CLRRTS);
+        if (fSucc)
+            pThis->PortCfg.fRtsControl = RTS_CONTROL_DISABLE;
+    }
 
     int rc = VINF_SUCCESS;
     if (!fSucc)
