@@ -1200,11 +1200,19 @@ static DECLCALLBACK(int) vusbDevUrbIoThread(RTTHREAD hThread, void *pvUser)
 
     while (!ASMAtomicReadBool(&pDev->fTerminate))
     {
+        /*
+         * Don't reap URBs while the device is resetting, it isn't safe.
+         * RTReqQueueProcess() returns immediately when there is nothing to do,
+         * so wait a bit for requests in the reset case to avoid a busy loop.
+         */
+        RTMSINTERVAL cMillies = 0;
         if (vusbDevGetState(pDev) != VUSB_DEVICE_STATE_RESET)
             vusbUrbDoReapAsyncDev(pDev, RT_INDEFINITE_WAIT);
+        else
+            cMillies = 10;
 
         /* Process any URBs waiting to be cancelled first. */
-        int rc = RTReqQueueProcess(pDev->hReqQueueSync, 0); /* Don't wait if there is nothing to do. */
+        int rc = RTReqQueueProcess(pDev->hReqQueueSync, cMillies);
         Assert(RT_SUCCESS(rc) || rc == VERR_TIMEOUT); NOREF(rc);
     }
 
