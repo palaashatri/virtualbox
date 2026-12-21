@@ -1613,6 +1613,11 @@ static int usbLibMonDevicesUpdate(PVBOXUSBGLOBALSTATE pGlobal, PUSBDEVICE pDevs,
                     || MonInfo.enmState == USBDEVICESTATE_HELD_BY_PROXY
                     || MonInfo.enmState == USBDEVICESTATE_USED_BY_GUEST);
             pDevs->enmState = MonInfo.enmState;
+            /* The generation identifies this particular VBoxUSB device instance.
+             * It changes when the device is re-enumerated (e.g. reset by the device
+             * itself), which allows detecting that despite all the stable device
+             * properties being unchanged. */
+            pDevs->u64DeviceGen = MonInfo.uGeneration;
 
             if (pDevs->enmState != USBDEVICESTATE_USED_BY_HOST)
             {

@@ -115,6 +115,10 @@ typedef struct VBOXUSBFLT_DEVICE
     /* The device state. If the non-owner session is requesting the state while the device is grabbed,
      * the USBDEVICESTATE_USED_BY_HOST is returned. */
     VBOXUSBFLT_DEVSTATE  enmState;
+    /* Generation number of this device instance, unique for the lifetime of the system.
+     * Used by userland to detect that a device has been re-enumerated even though all
+     * its stable properties (VID/PID/revision/serial/location) are unchanged. */
+    uint64_t        uGeneration;
     volatile uint32_t cRefs;
     PDEVICE_OBJECT  Pdo;
     uint16_t        idVendor;
@@ -169,6 +173,8 @@ typedef struct VBOXUSBFLTGLOBALS
     LIST_ENTRY ContextList;
     /* devices known to misbehave */
     LIST_ENTRY BlackDeviceList;
+    /* Source of VBOXUSBFLT_DEVICE::uGeneration. */
+    volatile uint64_t u64GenerationNext;
     VBOXUSBFLT_LOCK Lock;
 } VBOXUSBFLTGLOBALS, *PVBOXUSBFLTGLOBALS;
 static VBOXUSBFLTGLOBALS g_VBoxUsbFltGlobals;
@@ -1411,6 +1417,7 @@ NTSTATUS VBoxUsbFltGetDevice(PVBOXUSBFLTCTX pContext, HVBOXUSBDEVUSR hDevice, PU
 
         USBDEVICESTATE enmUsrState = vboxUsbDevGetUserState(pContext, pDevice);
         pInfo->enmState = enmUsrState;
+        pInfo->uGeneration = pDevice->uGeneration;
         VBOXUSBFLT_LOCK_RELEASE();
         return STATUS_SUCCESS;
     }
@@ -1456,6 +1463,7 @@ NTSTATUS VBoxUsbFltPdoAdd(PDEVICE_OBJECT pPdo, BOOLEAN *pbFiltered)
     }
 
     pDevice->enmState = VBOXUSBFLT_DEVSTATE_ADDED;
+    pDevice->uGeneration = ASMAtomicIncU64(&g_VBoxUsbFltGlobals.u64GenerationNext);
     pDevice->cRefs = 1;
     NTSTATUS Status = vboxUsbFltDevPopulate(pDevice, pPdo /* , TRUE /* need all props */);
     if (!NT_SUCCESS(Status))
