@@ -1007,9 +1007,27 @@ int HostUSBDevice::i_compare(PCUSBDEVICE aDev2)
 {
     AssertReturn(isWriteLockOnCurrentThread(), -1);
     //Log3(("%Rfn: %p {%s}\n", __PRETTY_FUNCTION__, this, mName));
-    return i_compare(mUsb, aDev2,
-                        mUniSubState == kHostUSBDeviceSubState_AwaitingDetach /* (In case we don't get the detach notice.) */
-                     || mUniSubState == kHostUSBDeviceSubState_AwaitingReAttach);
+    bool const fIsAwaitingReAttach =
+           mUniSubState == kHostUSBDeviceSubState_AwaitingDetach /* (In case we don't get the detach notice.) */
+        || mUniSubState == kHostUSBDeviceSubState_AwaitingReAttach;
+    int iDiff = i_compare(mUsb, aDev2, fIsAwaitingReAttach);
+#ifdef RT_OS_WINDOWS
+    /*
+     * The VBoxUSB device instance may have been re-created, for example when the
+     * device reset itself, while it is attached to a VM.  All the stable device
+     * properties are then unchanged, but the handle and the state the VM's USB
+     * proxy holds are stale.  Treat it as detached so the VM is told to let go
+     * of it and the re-enumerated device can be captured and attached again.
+     */
+    if (    !iDiff
+        &&  !fIsAwaitingReAttach
+        &&  (   mUniState == kHostUSBDeviceState_UsedByVM
+             || mUniState == kHostUSBDeviceState_AttachingToVM)
+        &&  aDev2->u64DeviceGen
+        &&  mUsb->u64DeviceGen != aDev2->u64DeviceGen)
+        iDiff = mUsb->u64DeviceGen < aDev2->u64DeviceGen ? -1 : 1;
+#endif
+    return iDiff;
 }
 
 /**

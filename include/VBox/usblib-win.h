@@ -89,7 +89,7 @@ DEFINE_GUID(GUID_CLASS_VBOXUSB, 0x873fdf, 0xCAFE, 0x80EE, 0xaa, 0x5e, 0x0, 0xc0,
 #endif
 
 #define USBMON_MAJOR_VERSION              5
-#define USBMON_MINOR_VERSION              0
+#define USBMON_MINOR_VERSION              1
 
 #define USBDRV_MAJOR_VERSION              5
 #define USBDRV_MINOR_VERSION              0
@@ -138,6 +138,9 @@ typedef struct
 typedef struct
 {
     USBDEVICESTATE enmState;
+    /** Generation number of the VBoxUSB device instance.
+     * Changes when the device is re-enumerated, e.g. reset by the device itself. */
+    uint64_t        uGeneration;
 } USBSUP_GETDEV_MON, *PUSBSUP_GETDEV_MON;
 
 typedef struct

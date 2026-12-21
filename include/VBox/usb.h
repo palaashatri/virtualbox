@@ -150,6 +150,9 @@ typedef struct USBDEVICE
     char           *pszAltAddress;
     /** The hub name. */
     char           *pszHubName;
+    /** Generation number of the VBoxUSB proxy instance, 0 if not captured.
+     * Changes when the device is re-enumerated (e.g. reset by the device itself). */
+    uint64_t        u64DeviceGen;
 #endif
 #ifdef RT_OS_SOLARIS
     /** The /devices path of the device. */
