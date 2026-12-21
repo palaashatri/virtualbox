@@ -34,6 +34,7 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QCoreApplication>
+#include <QFontMetrics>
 #include <QGridLayout>
 #include <QLabel>
 #include <QPainter>
@@ -770,8 +771,16 @@ QSize UIVerticalScrollArea::minimumSizeHint() const
     const int iMinWidth = viewportSizeHint().width()
                         + verticalScrollBar()->sizeHint().width()
                         + frameWidth() * 2;
-    const int iMinHeight = qMax(QScrollArea::minimumSizeHint().height(),
-                                (int)(iMinWidth / 1.6));
+    int iMinHeight = qMax(QScrollArea::minimumSizeHint().height(),
+                          (int)(iMinWidth / 1.6));
+    /* Do not request more height than the screen can give us, otherwise the dialog
+     * won't fit on displays with high DPI scaling. Reserve about ten text lines
+     * for the rest of the dialog (mode checkbox, filter editor and button box). */
+    const QRect availableGeo = gpDesktop->availableGeometry(this);
+    if (availableGeo.isValid())
+        iMinHeight = qMin(iMinHeight,
+                          qMax(availableGeo.height() - QFontMetrics(font()).height() * 10,
+                               QScrollArea::minimumSizeHint().height()));
     return QSize(iMinWidth, iMinHeight);
 }
 
@@ -917,7 +926,7 @@ void UIAdvancedSettingsDialog::sltHandleSerializationFinished()
         /* Make sure layout request processed before we resize widget to new size: */
         QCoreApplication::sendPostedEvents(0, QEvent::LayoutRequest);
         /* Resize to minimum size: */
-        resize(minimumSizeHint());
+        resizeToMinimum();
         /* Explicit centering according to our parent: */
         gpDesktop->centerWidget(this, parentWidget(), false);
     }
@@ -1062,6 +1071,17 @@ void UIAdvancedSettingsDialog::showEvent(QShowEvent *pEvent)
     QMainWindow::showEvent(pEvent);
 }
 
+void UIAdvancedSettingsDialog::resizeToMinimum()
+{
+    /* Resize to minimum size but make sure the dialog still fits the available screen space: */
+    QSize settingsSize = minimumSizeHint();
+    const QWidget *pRelative = parentWidget() ? parentWidget()->window() : this;
+    const QRect availableGeo = gpDesktop->availableGeometry(pRelative);
+    if (availableGeo.isValid())
+        settingsSize = settingsSize.boundedTo(availableGeo.size());
+    resize(settingsSize);
+}
+
 void UIAdvancedSettingsDialog::polishEvent()
 {
     /* Prevent handler from calling twice: */
@@ -1079,7 +1099,7 @@ void UIAdvancedSettingsDialog::polishEvent()
     sltHandleExperienceModeChanged();
 
     /* Resize to minimum size: */
-    resize(minimumSizeHint());
+    resizeToMinimum();
     /* Explicit centering according to our parent: */
     gpDesktop->centerWidget(this, parentWidget(), false);
 
