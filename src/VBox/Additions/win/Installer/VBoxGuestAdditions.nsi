@@ -761,6 +761,11 @@ Section /o $(VBOX_COMPONENT_STARTMENU) SEC04
 
   Delete /REBOOTOK "$SMPROGRAMS\${PRODUCT_NAME}\Website.lnk" ; Changed to Website.url in r153663, so remove the old one
 
+  ; Create the entries for all users rather than for whoever happens to run
+  ; the installer (which may be SYSTEM), making them visible to every user of
+  ; the guest.  The uninstaller uses the same context.
+  SetShellVarContext all
+
   CreateDirectory "$SMPROGRAMS\${PRODUCT_NAME}"
   WriteIniStr     "$SMPROGRAMS\${PRODUCT_NAME}\Website.url"   "InternetShortcut" "URL" "${PRODUCT_WEB_SITE}"
   CreateShortCut  "$SMPROGRAMS\${PRODUCT_NAME}\Uninstall.lnk" "$INSTDIR\uninst.exe"
