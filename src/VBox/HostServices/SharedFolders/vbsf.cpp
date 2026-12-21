@@ -2047,6 +2047,27 @@ static int vbsfSetFileInfo(SHFLCLIENTDATA *pClient, SHFLROOT root, SHFLHANDLE Ha
         {
             RTFMODE fMode = pSFDEntry->Attr.fMode;
 
+#ifdef RT_OS_WINDOWS
+            /*
+             * POSIX guests (e.g. Linux) only supply UNIX permission bits and know
+             * nothing about the DOS/NT attributes.  For such a mode IPRT maps the
+             * permissions to FILE_ATTRIBUTE_NORMAL or FILE_ATTRIBUTE_READONLY, and
+             * NtSetInformationFile then clears all other attributes.  In particular
+             * the archive attribute, which the file system sets on every file
+             * modification, must not be cleared by a chmod() from the guest (e.g.
+             * a browser adjusting the permissions of a downloaded file).  Keep the
+             * archive attribute and still map the requested permissions to the
+             * read-only attribute, as IPRT would do for a UNIX-only mode.
+             */
+            if (   type == SHFL_HF_TYPE_FILE
+                && !(fMode & RTFS_DOS_MASK))
+            {
+                if (!(fMode & (RTFS_UNIX_IWUSR | RTFS_UNIX_IWGRP | RTFS_UNIX_IWOTH)))
+                    fMode |= RTFS_DOS_READONLY;
+                fMode |= RTFS_DOS_ARCHIVED;
+            }
+#endif
+
             if (type == SHFL_HF_TYPE_FILE)
             {
 #ifndef RT_OS_WINDOWS

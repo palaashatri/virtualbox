@@ -1529,8 +1529,14 @@ void testFSInfoQuerySetFMode(RTTEST hTest)
     rc = sfInformation(&svcTable, Root, Handle, SHFL_INFO_SET | SHFL_INFO_FILE,
                        sizeof(Info), &Info);
     RTTEST_CHECK_RC_OK(hTest, rc);
+#ifdef RT_OS_WINDOWS
+    /* A UNIX-only mode must not clear the archive attribute (see vbsfSetFileInfo). */
+    RTTEST_CHECK_MSG(hTest, g_testRTFileSet_fMode == (fMode | RTFS_DOS_ARCHIVED),
+                     (hTest, "fMode=%#x\n", (RTFMODE)g_testRTFileSet_fMode));
+#else
     RTTEST_CHECK_MSG(hTest, g_testRTFileSet_fMode == fMode,
                      (hTest, "Size=%llu\n", LLUIFY(g_testRTFileSet_fMode)));
+#endif
     unmapAndRemoveMapping(hTest, &svcTable, Root, "testname");
     rc = svcTable.pfnDisconnect(NULL, 0, svcTable.pvService);
     AssertReleaseRC(rc);
