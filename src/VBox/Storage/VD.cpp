@@ -336,6 +336,10 @@ typedef struct VDIOSTORAGE
     PVDIO                        pVDIo;
     /** AVL tree for pending async metadata transfers. */
     PAVLRFOFFTREE                pTreeMetaXfers;
+    /** List of metadata transfers waiting for space in the tree above (VDMETAXFER::NodePending). */
+    RTLISTANCHOR                 ListMetaXfersPending;
+    /** Flag whether we are currently processing the pending list. */
+    bool                         fProcessingPending;
     /** Storage handle */
     void                        *pStorage;
 } VDIOSTORAGE;
@@ -369,6 +373,14 @@ typedef struct VDMETAXFER
     /** List of I/O contexts updating the shadow buffer while there is a write
      * in progress. */
     RTLISTNODE       ListIoCtxShwWrites;
+    /** Node for the pending list of the storage handle if this transfer
+     * couldn't be inserted into the range tree yet. */
+    RTLISTNODE       NodePending;
+    /** I/O task to issue once this transfer got inserted into the range tree
+     * (pending transfers only). */
+    PVDIOTASK        pIoTask;
+    /** Flag whether this transfer is linked into the range tree of the storage handle. */
+    bool             fInTree;
     /** Data stored - variable size. */
     uint8_t          abData[1];
 } VDMETAXFER;
@@ -390,6 +402,7 @@ static DECLCALLBACK(int) vdWriteHelperAsync(PVDIOCTX pIoCtx);
 static void vdDiskProcessBlockedIoCtx(PVDISK pDisk);
 static int vdDiskUnlock(PVDISK pDisk, PVDIOCTX pIoCtxRc);
 static DECLCALLBACK(void) vdIoCtxSyncComplete(void *pvUser1, void *pvUser2, int rcReq);
+static void vdMetaXferPendingProcess(PVDIOSTORAGE pIoStorage);
 
 /**
  * internal: issue error message.
@@ -1215,8 +1228,11 @@ DECLINLINE(PVDMETAXFER) vdMetaXferAlloc(PVDIOSTORAGE pIoStorage, uint64_t uOffse
         pMetaXfer->pIoStorage   = pIoStorage;
         pMetaXfer->cRefs        = 0;
         pMetaXfer->pbDataShw    = NULL;
+        pMetaXfer->pIoTask      = NULL;
+        pMetaXfer->fInTree      = false;
         RTListInit(&pMetaXfer->ListIoCtxWaiting);
         RTListInit(&pMetaXfer->ListIoCtxShwWrites);
+        RTListInit(&pMetaXfer->NodePending);
     }
     return pMetaXfer;
 }
@@ -3493,6 +3509,7 @@ static int vdMetaXferCompleted(PVDIOSTORAGE pIoStorage, PFNVDXFERCOMPLETED pfnCo
     PVDISK pDisk = pIoStorage->pVDIo->pDisk;
     RTLISTANCHOR ListIoCtxWaiting;
     bool fFlush;
+    bool fFreed = false;
 
     LogFlowFunc(("pIoStorage=%#p pfnComplete=%#p pvUser=%#p pMetaXfer=%#p rcReq=%Rrc\n",
                  pIoStorage, pfnComplete, pvUser, pMetaXfer, rcReq));
@@ -3508,9 +3525,13 @@ static int vdMetaXferCompleted(PVDIOSTORAGE pIoStorage, PFNVDXFERCOMPLETED pfnCo
         if (RT_FAILURE(rcReq))
         {
             /* Remove from the AVL tree. */
-            LogFlow(("Removing meta xfer=%#p\n", pMetaXfer));
-            bool fRemoved = RTAvlrFileOffsetRemove(pIoStorage->pTreeMetaXfers, pMetaXfer->Core.Key) != NULL;
-            Assert(fRemoved); NOREF(fRemoved);
+            if (pMetaXfer->fInTree)
+            {
+                LogFlow(("Removing meta xfer=%#p\n", pMetaXfer));
+                bool fRemoved = RTAvlrFileOffsetRemove(pIoStorage->pTreeMetaXfers, pMetaXfer->Core.Key) != NULL;
+                Assert(fRemoved); NOREF(fRemoved);
+                pMetaXfer->fInTree = false;
+            }
             /* If this was a write check if there is a shadow buffer with updated data. */
             if (pMetaXfer->pbDataShw)
             {
@@ -3520,7 +3541,7 @@ static int vdMetaXferCompleted(PVDIOSTORAGE pIoStorage, PFNVDXFERCOMPLETED pfnCo
                 RTMemFree(pMetaXfer->pbDataShw);
                 pMetaXfer->pbDataShw = NULL;
             }
-            RTMemFree(pMetaXfer);
+            fFreed = true;
         }
         else
         {
@@ -3582,22 +3603,182 @@ static int vdMetaXferCompleted(PVDIOSTORAGE pIoStorage, PFNVDXFERCOMPLETED pfnCo
     }
 
     /* Remove if not used anymore. */
-    if (!fFlush)
+    if (fFreed)
+    {
+        RTMemFree(pMetaXfer);
+        vdMetaXferPendingProcess(pIoStorage);
+    }
+    else if (!fFlush)
     {
         pMetaXfer->cRefs--;
         if (!pMetaXfer->cRefs && RTListIsEmpty(&pMetaXfer->ListIoCtxWaiting))
         {
-            /* Remove from the AVL tree. */
-            LogFlow(("Removing meta xfer=%#p\n", pMetaXfer));
-            bool fRemoved = RTAvlrFileOffsetRemove(pIoStorage->pTreeMetaXfers, pMetaXfer->Core.Key) != NULL;
-            Assert(fRemoved); NOREF(fRemoved);
+            if (pMetaXfer->fInTree)
+            {
+                /* Remove from the AVL tree. */
+                LogFlow(("Removing meta xfer=%#p\n", pMetaXfer));
+                bool fRemoved = RTAvlrFileOffsetRemove(pIoStorage->pTreeMetaXfers, pMetaXfer->Core.Key) != NULL;
+                Assert(fRemoved); NOREF(fRemoved);
+                pMetaXfer->fInTree = false;
+            }
             RTMemFree(pMetaXfer);
+            vdMetaXferPendingProcess(pIoStorage);
         }
     }
     else
         RTMemFree(pMetaXfer);
 
     return VINF_SUCCESS;
+}
+
+
+/**
+ * Gets the metadata transfer which fully covers the given range.
+ *
+ * The metadata transfer tree is a range tree, so an exact key lookup is not
+ * sufficient: a transfer for a sub-range of a pending larger transfer would not
+ * find it and could end up creating an overlapping (and thus untracked)
+ * transfer.
+ *
+ * @returns Pointer to the covering metadata transfer or NULL if none was found.
+ * @param   pIoStorage  The storage handle the transfers belong to.
+ * @param   uOffset     The offset of the range to look for.
+ * @param   cbRange     Size of the range in bytes.
+ */
+static PVDMETAXFER vdMetaXferGetContaining(PVDIOSTORAGE pIoStorage, uint64_t uOffset, size_t cbRange)
+{
+    PVDMETAXFER pMetaXfer = (PVDMETAXFER)RTAvlrFileOffsetRangeGet(pIoStorage->pTreeMetaXfers, uOffset);
+    if (   pMetaXfer
+        && (   !cbRange
+            || pMetaXfer->Core.KeyLast >= (RTFOFF)(uOffset + cbRange - 1)))
+        return pMetaXfer;
+
+    return NULL;
+}
+
+
+/**
+ * Adds a metadata transfer which cannot be inserted into the range tree yet to
+ * the pending list and defers the given I/O context until it can be processed.
+ *
+ * @returns VBox status code.
+ * @param   pIoStorage  The storage handle the transfer belongs to.
+ * @param   pMetaXfer   The metadata transfer which could not be inserted.
+ * @param   pIoCtx      The I/O context waiting for the transfer.
+ * @param   pIoTask     The I/O task to issue once the transfer gets inserted.
+ * @param   fTxDir      The transfer direction.
+ */
+static int vdMetaXferPendingAdd(PVDIOSTORAGE pIoStorage, PVDMETAXFER pMetaXfer, PVDIOCTX pIoCtx,
+                               PVDIOTASK pIoTask, uint32_t fTxDir)
+{
+    PVDIOCTXDEFERRED pDeferred = (PVDIOCTXDEFERRED)RTMemAllocZ(sizeof(VDIOCTXDEFERRED));
+    if (RT_UNLIKELY(!pDeferred))
+        return VERR_NO_MEMORY;
+
+    RTListInit(&pDeferred->NodeDeferred);
+    pDeferred->pIoCtx = pIoCtx;
+
+    VDMETAXFER_TXDIR_SET(pMetaXfer->fFlags, fTxDir);
+    pMetaXfer->pIoTask = pIoTask;
+    RTListAppend(&pIoStorage->ListMetaXfersPending, &pMetaXfer->NodePending);
+
+    ASMAtomicIncU32(&pIoCtx->cMetaTransfersPending);
+    RTListAppend(&pMetaXfer->ListIoCtxWaiting, &pDeferred->NodeDeferred);
+
+    return VINF_SUCCESS;
+}
+
+
+/**
+ * Issues the I/O for a metadata transfer which was waiting for space in the
+ * range tree and got inserted now.
+ *
+ * @param   pIoStorage  The storage handle the transfer belongs to.
+ * @param   pMetaXfer   The metadata transfer to issue.
+ */
+static void vdMetaXferPendingIssue(PVDIOSTORAGE pIoStorage, PVDMETAXFER pMetaXfer)
+{
+    PVDISK pDisk = pIoStorage->pVDIo->pDisk;
+    PVDIOTASK pIoTask = pMetaXfer->pIoTask;
+    RTSGSEG Seg;
+    void *pvTask = NULL;
+
+    AssertPtr(pIoTask);
+    pMetaXfer->pIoTask = NULL;
+
+    Seg.cbSeg = pMetaXfer->cbMeta;
+    Seg.pvSeg = pMetaXfer->abData;
+
+    int rc;
+    uint32_t const fTxDir = VDMETAXFER_TXDIR_GET(pMetaXfer->fFlags);
+    if (fTxDir == VDMETAXFER_TXDIR_READ)
+        rc = pIoStorage->pVDIo->pInterfaceIo->pfnReadAsync(pIoStorage->pVDIo->pInterfaceIo->Core.pvUser,
+                                                          pIoStorage->pStorage, pMetaXfer->Core.Key,
+                                                          &Seg, 1, pMetaXfer->cbMeta, pIoTask, &pvTask);
+    else
+    {
+        Assert(fTxDir == VDMETAXFER_TXDIR_WRITE);
+        rc = pIoStorage->pVDIo->pInterfaceIo->pfnWriteAsync(pIoStorage->pVDIo->pInterfaceIo->Core.pvUser,
+                                                           pIoStorage->pStorage, pMetaXfer->Core.Key,
+                                                           &Seg, 1, pMetaXfer->cbMeta, pIoTask, &pvTask);
+    }
+
+    if (RT_SUCCESS(rc))
+    {
+        /* Completed synchronously, process it like a normal completion. */
+        VDMETAXFER_TXDIR_SET(pMetaXfer->fFlags, VDMETAXFER_TXDIR_NONE);
+        vdMetaXferCompleted(pIoStorage, pIoTask->pfnComplete, pIoTask->pvUser, pMetaXfer, VINF_SUCCESS);
+        vdIoTaskFree(pDisk, pIoTask);
+    }
+    else if (rc != VERR_VD_ASYNC_IO_IN_PROGRESS)
+    {
+        LogFlowFunc(("Issuing pending meta xfer %#p failed with %Rrc\n", pMetaXfer, rc));
+        VDMETAXFER_TXDIR_SET(pMetaXfer->fFlags, VDMETAXFER_TXDIR_NONE);
+        vdMetaXferCompleted(pIoStorage, pIoTask->pfnComplete, pIoTask->pvUser, pMetaXfer, rc);
+        vdIoTaskFree(pDisk, pIoTask);
+    }
+}
+
+
+/**
+ * Tries to insert metadata transfers which are waiting for space in the range
+ * tree.
+ *
+ * @param   pIoStorage  The storage handle to process the pending list for.
+ */
+static void vdMetaXferPendingProcess(PVDIOSTORAGE pIoStorage)
+{
+    if (pIoStorage->fProcessingPending)
+        return;
+
+    pIoStorage->fProcessingPending = true;
+
+    /*
+     * Repeat as long as something could be inserted: a synchronously completed
+     * transfer may have freed space for more.  The iteration cap prevents
+     * endless looping if callbacks keep adding new pending transfers.
+     */
+    for (unsigned cPasses = 0; cPasses < 100; cPasses++)
+    {
+        bool fInsertedAny = false;
+        PVDMETAXFER pMetaXfer;
+        PVDMETAXFER pNext;
+        RTListForEachSafe(&pIoStorage->ListMetaXfersPending, pMetaXfer, pNext, VDMETAXFER, NodePending)
+        {
+            if (RTAvlrFileOffsetInsert(pIoStorage->pTreeMetaXfers, &pMetaXfer->Core))
+            {
+                pMetaXfer->fInTree = true;
+                RTListNodeRemove(&pMetaXfer->NodePending);
+                vdMetaXferPendingIssue(pIoStorage, pMetaXfer);
+                fInsertedAny = true;
+            }
+        }
+
+        if (!fInsertedAny)
+            break;
+    }
+
+    pIoStorage->fProcessingPending = false;
 }
 
 /**
@@ -3788,6 +3969,9 @@ static DECLCALLBACK(int) vdIOIntOpen(void *pvUser, const char *pszLocation,
     if (!pIoStorage)
         return VERR_NO_MEMORY;
 
+    RTListInit(&pIoStorage->ListMetaXfersPending);
+    pIoStorage->fProcessingPending = false;
+
     /* Create the AVl tree. */
     pIoStorage->pTreeMetaXfers = (PAVLRFOFFTREE)RTMemAllocZ(sizeof(AVLRFOFFTREE));
     if (pIoStorage->pTreeMetaXfers)
@@ -3826,6 +4010,30 @@ static DECLCALLBACK(int) vdIOIntClose(void *pvUser, PVDIOSTORAGE pIoStorage)
 
     /* We free everything here, even if closing the file failed for some reason. */
     rc = pVDIo->pInterfaceIo->pfnClose(pVDIo->pInterfaceIo->Core.pvUser, pIoStorage->pStorage);
+
+    /*
+     * There should be no pending metadata transfers left, but free them
+     * to not leak anything if there are.
+     */
+    PVDMETAXFER pMetaXfer;
+    while ((pMetaXfer = RTListGetFirst(&pIoStorage->ListMetaXfersPending, VDMETAXFER, NodePending)) != NULL)
+    {
+        AssertMsgFailed(("Pending metadata transfer at close!\n"));
+        RTListNodeRemove(&pMetaXfer->NodePending);
+        if (pMetaXfer->pIoTask)
+        {
+            vdIoTaskFree(pVDIo->pDisk, pMetaXfer->pIoTask);
+            pMetaXfer->pIoTask = NULL;
+        }
+        while (!RTListIsEmpty(&pMetaXfer->ListIoCtxWaiting))
+        {
+            PVDIOCTXDEFERRED pDeferred = RTListGetFirst(&pMetaXfer->ListIoCtxWaiting, VDIOCTXDEFERRED, NodeDeferred);
+            RTListNodeRemove(&pDeferred->NodeDeferred);
+            RTMemFree(pDeferred);
+        }
+        RTMemFree(pMetaXfer);
+    }
+
     RTAvlrFileOffsetDestroy(pIoStorage->pTreeMetaXfers, vdIOIntTreeMetaXferDestroy, NULL);
     RTMemFree(pIoStorage->pTreeMetaXfers);
     RTMemFree(pIoStorage);
@@ -4177,7 +4385,7 @@ static DECLCALLBACK(int) vdIOIntReadMeta(void *pvUser, PVDIOSTORAGE pIoStorage, 
     }
     else
     {
-        pMetaXfer = (PVDMETAXFER)RTAvlrFileOffsetGet(pIoStorage->pTreeMetaXfers, uOffset);
+        pMetaXfer = vdMetaXferGetContaining(pIoStorage, uOffset, cbRead);
         if (!pMetaXfer)
         {
 #ifdef RT_STRICT
@@ -4198,6 +4406,26 @@ static DECLCALLBACK(int) vdIOIntReadMeta(void *pvUser, PVDIOSTORAGE pIoStorage, 
                 return VERR_NO_MEMORY;
             }
 
+            /*
+             * Insert into the range tree before issuing the I/O. Overlapping
+             * transfers are not allowed, so if the insertion fails an older
+             * transfer for an overlapping range is still pending. Wait for it
+             * to go away instead of issuing an untracked I/O which could never
+             * be found again by a retry.
+             */
+            if (!RTAvlrFileOffsetInsert(pIoStorage->pTreeMetaXfers, &pMetaXfer->Core))
+            {
+                int rc2 = vdMetaXferPendingAdd(pIoStorage, pMetaXfer, pIoCtx, pIoTask, VDMETAXFER_TXDIR_READ);
+                if (RT_FAILURE(rc2))
+                {
+                    vdIoTaskFree(pDisk, pIoTask);
+                    RTMemFree(pMetaXfer);
+                    return rc2;
+                }
+                return VERR_VD_NOT_ENOUGH_METADATA;
+            }
+            pMetaXfer->fInTree = true;
+
             Seg.cbSeg = cbRead;
             Seg.pvSeg = pMetaXfer->abData;
 
@@ -4206,15 +4434,6 @@ static DECLCALLBACK(int) vdIOIntReadMeta(void *pvUser, PVDIOSTORAGE pIoStorage, 
                                                    pIoStorage->pStorage,
                                                    uOffset, &Seg, 1,
                                                    cbRead, pIoTask, &pvTask);
-
-            if (RT_SUCCESS(rc) || rc == VERR_VD_ASYNC_IO_IN_PROGRESS)
-            {
-                bool fInserted = RTAvlrFileOffsetInsert(pIoStorage->pTreeMetaXfers, &pMetaXfer->Core);
-                Assert(fInserted); NOREF(fInserted);
-            }
-            else
-                RTMemFree(pMetaXfer);
-
             if (RT_SUCCESS(rc))
             {
                 VDMETAXFER_TXDIR_SET(pMetaXfer->fFlags, VDMETAXFER_TXDIR_NONE);
@@ -4222,6 +4441,14 @@ static DECLCALLBACK(int) vdIOIntReadMeta(void *pvUser, PVDIOSTORAGE pIoStorage, 
             }
             else if (rc == VERR_VD_ASYNC_IO_IN_PROGRESS && !pfnComplete)
                 rc = VERR_VD_NOT_ENOUGH_METADATA;
+            else if (rc != VERR_VD_ASYNC_IO_IN_PROGRESS)
+            {
+                bool fRemoved = RTAvlrFileOffsetRemove(pIoStorage->pTreeMetaXfers, pMetaXfer->Core.Key) != NULL;
+                Assert(fRemoved); NOREF(fRemoved);
+                vdIoTaskFree(pDisk, pIoTask);
+                RTMemFree(pMetaXfer);
+                pMetaXfer = NULL;
+            }
         }
 
         Assert(RT_VALID_PTR(pMetaXfer) || RT_FAILURE(rc));
@@ -4244,13 +4471,13 @@ static DECLCALLBACK(int) vdIOIntReadMeta(void *pvUser, PVDIOSTORAGE pIoStorage, 
             else
             {
                 /* Transfer the data. */
+                size_t const offDelta = (size_t)(uOffset - (uint64_t)pMetaXfer->Core.Key);
                 pMetaXfer->cRefs++;
-                Assert(pMetaXfer->cbMeta >= cbRead);
-                Assert(pMetaXfer->Core.Key == (RTFOFF)uOffset);
+                Assert(pMetaXfer->cbMeta >= cbRead + offDelta);
                 if (pMetaXfer->pbDataShw)
-                    memcpy(pvBuf, pMetaXfer->pbDataShw, cbRead);
+                    memcpy(pvBuf, pMetaXfer->pbDataShw + offDelta, cbRead);
                 else
-                    memcpy(pvBuf, pMetaXfer->abData, cbRead);
+                    memcpy(pvBuf, pMetaXfer->abData + offDelta, cbRead);
                 *ppMetaXfer = pMetaXfer;
             }
         }
@@ -4270,7 +4497,6 @@ static DECLCALLBACK(int) vdIOIntWriteMeta(void *pvUser, PVDIOSTORAGE pIoStorage,
     RTSGSEG Seg;
     PVDIOTASK pIoTask;
     PVDMETAXFER pMetaXfer = NULL;
-    bool fInTree = false;
     void *pvTask = NULL;
 
     LogFlowFunc(("pvUser=%#p pIoStorage=%#p uOffset=%llu pvBuf=%#p cbWrite=%u\n",
@@ -4298,7 +4524,8 @@ static DECLCALLBACK(int) vdIOIntWriteMeta(void *pvUser, PVDIOSTORAGE pIoStorage,
     }
     else
     {
-        pMetaXfer = (PVDMETAXFER)RTAvlrFileOffsetGet(pIoStorage->pTreeMetaXfers, uOffset);
+        size_t offDelta = 0;
+        pMetaXfer = vdMetaXferGetContaining(pIoStorage, uOffset, cbWrite);
         if (!pMetaXfer)
         {
             /* Allocate a new meta transfer. */
@@ -4308,44 +4535,86 @@ static DECLCALLBACK(int) vdIOIntWriteMeta(void *pvUser, PVDIOSTORAGE pIoStorage,
         }
         else
         {
-            Assert(pMetaXfer->cbMeta >= cbWrite);
-            Assert(pMetaXfer->Core.Key == (RTFOFF)uOffset);
-            fInTree = true;
+            offDelta = (size_t)(uOffset - (uint64_t)pMetaXfer->Core.Key);
+            Assert(pMetaXfer->cbMeta >= cbWrite + offDelta);
         }
 
-        if (VDMETAXFER_TXDIR_GET(pMetaXfer->fFlags) == VDMETAXFER_TXDIR_NONE)
+        if (   VDMETAXFER_TXDIR_GET(pMetaXfer->fFlags) == VDMETAXFER_TXDIR_NONE
+            || VDMETAXFER_TXDIR_GET(pMetaXfer->fFlags) == VDMETAXFER_TXDIR_READ)
         {
             pIoTask = vdIoTaskMetaAlloc(pIoStorage, pfnComplete, pvCompleteUser, pMetaXfer);
             if (!pIoTask)
             {
-                RTMemFree(pMetaXfer);
+                if (!pMetaXfer->fInTree)
+                    RTMemFree(pMetaXfer);
                 return VERR_NO_MEMORY;
             }
 
-            memcpy(pMetaXfer->abData, pvBuf, cbWrite);
-            Seg.cbSeg = cbWrite;
-            Seg.pvSeg = pMetaXfer->abData;
+            if (   pMetaXfer->fInTree
+                && VDMETAXFER_TXDIR_GET(pMetaXfer->fFlags) == VDMETAXFER_TXDIR_NONE)
+            {
+                /*
+                 * Update the data covered by the existing transfer and write the
+                 * whole range back.  The rest of the buffer holds the data of
+                 * the pending transfer, so writing it back is harmless.
+                 */
+                memcpy(pMetaXfer->abData + offDelta, pvBuf, cbWrite);
+                Seg.cbSeg = pMetaXfer->cbMeta;
+                Seg.pvSeg = pMetaXfer->abData;
+            }
+            else
+            {
+                /*
+                 * A read is in progress for a range containing this write or this
+                 * is a new transfer.  Overwriting the buffer of the read would lose
+                 * the data read so far, so issue the write on a separate transfer
+                 * in the read case.
+                 */
+                if (pMetaXfer->fInTree)
+                {
+                    vdIoTaskFree(pDisk, pIoTask);
+                    pMetaXfer = vdMetaXferAlloc(pIoStorage, uOffset, cbWrite);
+                    if (!pMetaXfer)
+                        return VERR_NO_MEMORY;
+                    pIoTask = vdIoTaskMetaAlloc(pIoStorage, pfnComplete, pvCompleteUser, pMetaXfer);
+                    if (!pIoTask)
+                    {
+                        RTMemFree(pMetaXfer);
+                        return VERR_NO_MEMORY;
+                    }
+                }
+
+                memcpy(pMetaXfer->abData, pvBuf, cbWrite);
+                Seg.cbSeg = cbWrite;
+                Seg.pvSeg = pMetaXfer->abData;
+            }
 
             ASMAtomicIncU32(&pIoCtx->cMetaTransfersPending);
 
             VDMETAXFER_TXDIR_SET(pMetaXfer->fFlags, VDMETAXFER_TXDIR_WRITE);
             rc = pVDIo->pInterfaceIo->pfnWriteAsync(pVDIo->pInterfaceIo->Core.pvUser,
                                                     pIoStorage->pStorage,
-                                                    uOffset, &Seg, 1, cbWrite, pIoTask,
+                                                    pMetaXfer->Core.Key, &Seg, 1, Seg.cbSeg, pIoTask,
                                                     &pvTask);
             if (RT_SUCCESS(rc))
             {
                 VDMETAXFER_TXDIR_SET(pMetaXfer->fFlags, VDMETAXFER_TXDIR_NONE);
                 ASMAtomicDecU32(&pIoCtx->cMetaTransfersPending);
                 vdIoTaskFree(pDisk, pIoTask);
-                if (fInTree && !pMetaXfer->cRefs)
+                if (   pMetaXfer->fInTree
+                    && !pMetaXfer->cRefs
+                    && RTListIsEmpty(&pMetaXfer->ListIoCtxShwWrites))
                 {
                     LogFlow(("Removing meta xfer=%#p\n", pMetaXfer));
                     bool fRemoved = RTAvlrFileOffsetRemove(pIoStorage->pTreeMetaXfers, pMetaXfer->Core.Key) != NULL;
                     AssertMsg(fRemoved, ("Metadata transfer wasn't removed\n")); NOREF(fRemoved);
+                    pMetaXfer->fInTree = false;
                     RTMemFree(pMetaXfer);
                     pMetaXfer = NULL;
+                    vdMetaXferPendingProcess(pIoStorage);
                 }
+                else if (!pMetaXfer->fInTree)
+                    RTMemFree(pMetaXfer);
             }
             else if (rc == VERR_VD_ASYNC_IO_IN_PROGRESS)
             {
@@ -4355,18 +4624,24 @@ static DECLCALLBACK(int) vdIOIntWriteMeta(void *pvUser, PVDIOSTORAGE pIoStorage,
                 RTListInit(&pDeferred->NodeDeferred);
                 pDeferred->pIoCtx = pIoCtx;
 
-                if (!fInTree)
+                if (!pMetaXfer->fInTree)
                 {
-                    bool fInserted = RTAvlrFileOffsetInsert(pIoStorage->pTreeMetaXfers, &pMetaXfer->Core);
-                    Assert(fInserted); NOREF(fInserted);
+                    pMetaXfer->fInTree = RTAvlrFileOffsetInsert(pIoStorage->pTreeMetaXfers, &pMetaXfer->Core);
+                    Assert(pMetaXfer->fInTree);
                 }
 
                 RTListAppend(&pMetaXfer->ListIoCtxWaiting, &pDeferred->NodeDeferred);
             }
             else
             {
-                RTMemFree(pMetaXfer);
-                pMetaXfer = NULL;
+                VDMETAXFER_TXDIR_SET(pMetaXfer->fFlags, VDMETAXFER_TXDIR_NONE);
+                ASMAtomicDecU32(&pIoCtx->cMetaTransfersPending);
+                vdIoTaskFree(pDisk, pIoTask);
+                if (!pMetaXfer->fInTree)
+                {
+                    RTMemFree(pMetaXfer);
+                    pMetaXfer = NULL;
+                }
             }
         }
         else
@@ -4395,7 +4670,7 @@ static DECLCALLBACK(int) vdIOIntWriteMeta(void *pvUser, PVDIOSTORAGE pIoStorage,
                     RTListInit(&pDeferred->NodeDeferred);
                     pDeferred->pIoCtx = pIoCtx;
                     ASMAtomicIncU32(&pIoCtx->cMetaTransfersPending);
-                    memcpy(pMetaXfer->pbDataShw, pvBuf, cbWrite);
+                    memcpy(pMetaXfer->pbDataShw + offDelta, pvBuf, cbWrite);
                     RTListAppend(&pMetaXfer->ListIoCtxShwWrites, &pDeferred->NodeDeferred);
                 }
                 else
@@ -4446,11 +4721,16 @@ static DECLCALLBACK(void) vdIOIntMetaXferRelease(void *pvUser, PVDMETAXFER pMeta
         && VDMETAXFER_TXDIR_GET(pMetaXfer->fFlags) == VDMETAXFER_TXDIR_NONE)
     {
         /* Free the meta data entry. */
-        LogFlow(("Removing meta xfer=%#p\n", pMetaXfer));
-        bool fRemoved = RTAvlrFileOffsetRemove(pIoStorage->pTreeMetaXfers, pMetaXfer->Core.Key) != NULL;
-        AssertMsg(fRemoved, ("Metadata transfer wasn't removed\n")); NOREF(fRemoved);
+        if (pMetaXfer->fInTree)
+        {
+            LogFlow(("Removing meta xfer=%#p\n", pMetaXfer));
+            bool fRemoved = RTAvlrFileOffsetRemove(pIoStorage->pTreeMetaXfers, pMetaXfer->Core.Key) != NULL;
+            AssertMsg(fRemoved, ("Metadata transfer wasn't removed\n")); NOREF(fRemoved);
+            pMetaXfer->fInTree = false;
+        }
 
         RTMemFree(pMetaXfer);
+        vdMetaXferPendingProcess(pIoStorage);
     }
 }
 
