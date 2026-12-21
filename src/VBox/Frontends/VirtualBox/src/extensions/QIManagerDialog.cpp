@@ -29,6 +29,7 @@
 #include <QApplication>
 #include <QCloseEvent>
 #include <QMenuBar>
+#include <QMetaObject>
 #include <QPushButton>
 #include <QStyle>
 #include <QVBoxLayout>
@@ -87,6 +88,16 @@ QIManagerDialog::QIManagerDialog(QWidget *pCenterWidget)
 
 void QIManagerDialog::closeEvent(QCloseEvent *pEvent)
 {
+    /* If there is no listener to handle our close request, close ourselves,
+     * otherwise we would be left as a window impossible to close. That can
+     * happen when the owner of this dialog is already gone. */
+    if (!isSignalConnected(QMetaMethod::fromSignal(&QIManagerDialog::sigClose)))
+    {
+        pEvent->accept();
+        deleteLater();
+        return;
+    }
+
     /* Ignore the event itself: */
     pEvent->ignore();
     /* But tell the listener to close us (once): */
