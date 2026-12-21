@@ -235,14 +235,7 @@ void UIVMActivityOverviewRow::createCells()
         destroyCells();
 
     for (int i = (int) VMActivityOverviewColumn_Name; i < (int) VMActivityOverviewColumn_Max; ++i)
-    {
-#ifndef DEBUG
-        /* Hide VM exits in release builds: */
-        if (i == (int) VMActivityOverviewColumn_VMExits)
-            continue;
-#endif
         m_cells[i] = new QITableViewCell(this);
-    }
 
     /* Update name cell: */
     updateCellText(VMActivityOverviewColumn_Name, m_strMachineName);
