@@ -989,6 +989,15 @@ bool UIMouseHandler::mouseEvent(int iEventType, ulong uScreenId,
         QPoint viewportRectangleGlobalPos = m_views[uScreenId]->mapToGlobal(m_viewports[uScreenId]->pos());
         viewportRectangle.translate(-viewportRectangleGlobalPos);
 
+        /* If there is no valid area to warp within, the endless movement simulation
+         * below would only warp the cursor into a corner, so just skip it: */
+        if (viewportRectangle.isEmpty())
+        {
+            m_lastMousePos = globalPos;
+            m_fCursorPositionReseted = false;
+            return true;
+        }
+
         /* Compose boundaries: */
         const int iX1 = viewportRectangle.left() + 1;
         const int iY1 = viewportRectangle.top() + 1;
@@ -1007,16 +1016,12 @@ bool UIMouseHandler::mouseEvent(int iEventType, ulong uScreenId,
             p.setY(iY1 + 1);
         if (p != relativePos)
         {
-            // WORKAROUND:
-            // Underlying QCursor::setPos call requires coordinates, rescaled according to primary screen.
-            // For that we have to map logical coordinates to relative origin (to make logical=>physical conversion).
-            // Besides that we have to make sure m_lastMousePos still uses logical coordinates afterwards.
-            const double dDprPrimary = UIDesktopWidgetWatchdog::devicePixelRatio(UIDesktopWidgetWatchdog::primaryScreenNumber());
-            const double dDprCurrent = UIDesktopWidgetWatchdog::devicePixelRatio(m_windows.value(m_iMouseCaptureViewIndex));
-            const QRect screenGeometry = gpDesktop->screenGeometry(m_windows.value(m_iMouseCaptureViewIndex));
-            QPoint requiredMousePos = (m_viewports[uScreenId]->mapToGlobal(p) - screenGeometry.topLeft()) * dDprCurrent + screenGeometry.topLeft();
-            QCursor::setPos(requiredMousePos / dDprPrimary);
-            m_lastMousePos = requiredMousePos / dDprCurrent;
+            /* QCursor works with logical (device independent) coordinates, just like the
+             * mouse events and m_lastMousePos do, so warp to the mapped position without
+             * any manual DPI rescaling; Qt converts it to native pixels internally using
+             * the screen at that point. */
+            m_lastMousePos = m_viewports[uScreenId]->mapToGlobal(p);
+            QCursor::setPos(m_lastMousePos);
             m_fCursorPositionReseted = true;
         }
         else
@@ -1307,6 +1312,14 @@ void UIMouseHandler::updateMouseCursorClipping()
 
         /* Assign the visible-viewport-rectangle to the partial-viewport-rectangle: */
         m_mouseCursorClippingRect = viewportRectangle;
+
+        /* If there is no valid area to clip to, release the clipping and leave the
+         * endless movement simulation to its emptiness check: */
+        if (viewportRectangle.isEmpty())
+        {
+            ::ClipCursor(NULL);
+            return;
+        }
 
         /* Prepare clipping area: */
         // WORKAROUND:
