@@ -1037,7 +1037,59 @@ void UIMachineView::sltHandleActionTriggerViewScreenResize(int iScreen, const QS
 
 void UIMachineView::sltDesktopResized()
 {
+    /* Host-screen geometry (and thus the device-pixel-ratio) could have changed,
+     * make sure the scale-factor is reapplied for the new configuration: */
+    updateHostScreenDependentState();
     setMaximumGuestSize();
+}
+
+void UIMachineView::updateHostScreenDependentState()
+{
+    /* Acquire current host-screen number and device-pixel-ratio: */
+    const int iCurrentHostScreenNumber = UIDesktopWidgetWatchdog::screenNumber(this);
+    const double dCurrentDevicePixelRatio = UIDesktopWidgetWatchdog::devicePixelRatio(machineWindow());
+
+    /* Reapply the scale-factor if the device-pixel-ratio changed. That happens when
+     * the machine-window is moved to another host-screen with a different scaling,
+     * or when the host-screen configuration changes, e.g. on docking/undocking or
+     * after the host display woke up from sleep. Note that comparing host-screen
+     * numbers is not enough for that, since host-screen numbers are reassigned
+     * when host-screens are added or removed. */
+    if (m_dDevicePixelRatio != dCurrentDevicePixelRatio)
+    {
+        LogRel(("GUI: UIMachineView::updateHostScreenDependentState: Screen %d "
+                "device-pixel-ratio changed %g -> %g\n",
+                (int)m_uScreenId, m_dDevicePixelRatio, dCurrentDevicePixelRatio));
+        /* Remember the new device-pixel-ratio: */
+        m_dDevicePixelRatio = dCurrentDevicePixelRatio;
+        /* Reapply the machine-view scale-factor: */
+        applyMachineViewScaleFactor();
+        /* Adjust machine-view internals and, if necessary, machine-window geometry: */
+        handleScaleChange();
+        /* Make sure the whole viewport is repainted: */
+        viewport()->update();
+    }
+
+    /* If host-screen number changed, remember it: */
+    if (m_iHostScreenNumber != iCurrentHostScreenNumber)
+    {
+        m_iHostScreenNumber = iCurrentHostScreenNumber;
+        /* For 'normal'/'scaled' visual state type: */
+        if (   visualStateType() == UIVisualStateType_Normal
+            || visualStateType() == UIVisualStateType_Scale)
+        {
+            /* Make sure action-pool is of 'runtime' type: */
+            UIActionPoolRuntime *pActionPool = actionPool() && actionPool()->toRuntime() ? actionPool()->toRuntime() : 0;
+            AssertPtr(pActionPool);
+            if (pActionPool)
+            {
+                /* Inform action-pool about current guest-to-host screen mapping: */
+                QMap<int, int> screenMap = pActionPool->hostScreenForGuestScreenMap();
+                screenMap[m_uScreenId] = m_iHostScreenNumber;
+                pActionPool->setHostScreenForGuestScreenMap(screenMap);
+            }
+        }
+    }
 }
 
 void UIMachineView::sltHandleScaleFactorChange(const QUuid &uMachineID)
@@ -1222,6 +1274,7 @@ UIMachineView::UIMachineView(UIMachineWindow *pMachineWindow, ulong uScreenId)
     , m_uScreenId(uScreenId)
     , m_previousState(KMachineState_Null)
     , m_iHostScreenNumber(0)
+    , m_dDevicePixelRatio(1.0)
     , m_enmMaximumGuestScreenSizePolicy(MaximumGuestScreenSizePolicy_Automatic)
     , m_u64MaximumGuestSize(0)
 #ifdef VBOX_WITH_DRAG_AND_DROP
@@ -1909,32 +1962,11 @@ bool UIMachineView::eventFilter(QObject *pWatched, QEvent *pEvent)
                 }
                 break;
             }
+            case QEvent::ScreenChangeInternal:
             case QEvent::Move:
             {
-                /* Get current host-screen number: */
-                const int iCurrentHostScreenNumber = UIDesktopWidgetWatchdog::screenNumber(this);
-                if (m_iHostScreenNumber != iCurrentHostScreenNumber)
-                {
-                    /* Recache current host screen: */
-                    m_iHostScreenNumber = iCurrentHostScreenNumber;
-                    /* Reapply machine-view scale-factor if necessary: */
-                    applyMachineViewScaleFactor();
-                    /* For 'normal'/'scaled' visual state type: */
-                    if (   visualStateType() == UIVisualStateType_Normal
-                        || visualStateType() == UIVisualStateType_Scale)
-                    {
-                        /* Make sure action-pool is of 'runtime' type: */
-                        UIActionPoolRuntime *pActionPool = actionPool() && actionPool()->toRuntime() ? actionPool()->toRuntime() : 0;
-                        AssertPtr(pActionPool);
-                        if (pActionPool)
-                        {
-                            /* Inform action-pool about current guest-to-host screen mapping: */
-                            QMap<int, int> screenMap = pActionPool->hostScreenForGuestScreenMap();
-                            screenMap[m_uScreenId] = m_iHostScreenNumber;
-                            pActionPool->setHostScreenForGuestScreenMap(screenMap);
-                        }
-                    }
-                }
+                /* Make sure machine-view is in sync with the host-screen it is on: */
+                updateHostScreenDependentState();
                 break;
             }
             default:
