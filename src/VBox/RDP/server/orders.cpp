@@ -1229,6 +1229,19 @@ int VRDPTP::OutputOrder (unsigned uScreenId, VRDPStream *pStream, int32_t i32Op,
             VRDPTPLOG(("VRDPTP::OutputOrder: VRDP_ORDER_INTERNALCLS %d,%d %dx%d\n",
                        pOrder->x, pOrder->y, pOrder->w, pOrder->h));
 
+            /* The CLS is encoded as the OpaqueRect primary order, which shares
+             * the negotiation index with the PatBlt order. Do not send an order
+             * to a client, which did not announce support for it: such clients
+             * can drop the connection while decoding the order.
+             * The bitmap updates which follow the CLS repaint the guest display
+             * area.
+             */
+            if (   !m_caps.order.au8SupportedOrders[RDP_ORDER_NEG_INDEX_PATBLT]
+                && !m_caps.order.au8SupportedOrders[RDP_ORDER_NEG_INDEX_RECT])
+            {
+                break;
+            }
+
             if (pOrder->x == -1 && pOrder->y == -1)
             {
                 area.x = 0;
@@ -1257,18 +1270,11 @@ int VRDPTP::OutputOrder (unsigned uScreenId, VRDPStream *pStream, int32_t i32Op,
             /* The order has a 8 bit present field. */
             VRDP_INIT_PRESENT_1_BYTE();
 
-            /* Reset the clip region on the client.
-             * Workaround for rdesktop 1.5.0 bug.
+            /* No bounding rectangle is sent for the CLS: the area to clear is
+             * already clipped to the client area, so the rectangle would not
+             * restrict anything. Clients allocate a region for the bounds,
+             * which is not implemented in some clients.
              */
-            VRDEORDERBOUNDS bounds;
-
-            bounds.pt1.x = 0;
-            bounds.pt1.y = 0;
-            bounds.pt2.x = DesktopMap()->GetClientWidth();
-            bounds.pt2.y = DesktopMap()->GetClientHeight();
-
-            pu8Dst = voEncodeBounds (pu8Dst, &bounds,
-                                     pu8OrderFlags, &m_savedOrders.boundsPrevious);
 
             voEncodeOrderArea (true, &area, pu8OrderFlags,
                                &m_savedOrders.rect.area, &pu8Dst,
