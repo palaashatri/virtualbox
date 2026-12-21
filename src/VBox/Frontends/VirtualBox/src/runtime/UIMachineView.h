@@ -287,6 +287,10 @@ protected:
     /** Handles machine-view scale changes. */
     void handleScaleChange();
 
+    /** Updates the state which depends on the host-screen this view is on,
+      * including the cached host-screen number and device-pixel-ratio. */
+    void updateHostScreenDependentState();
+
     /** Returns the pause-pixmap: */
     const QPixmap& pausePixmap() const { return m_pausePixmap; }
     /** Returns the scaled pause-pixmap: */
@@ -401,6 +405,8 @@ protected:
 
     /** Holds current host-screen number. */
     int m_iHostScreenNumber;
+    /** Holds device-pixel-ratio of the host-screen this view is on. */
+    double m_dDevicePixelRatio;
 
     /** Holds the maximum guest screen size policy. */
     MaximumGuestScreenSizePolicy m_enmMaximumGuestScreenSizePolicy;
