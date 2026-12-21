@@ -71,6 +71,7 @@
 #endif
 #ifdef VBOX_WS_WIN
 # include "VBoxUtils-win.h"
+# include <iprt/win/shlobj.h>
 #endif
 #ifdef VBOX_WS_NIX
 # include "UIHostComboEditor.h"
@@ -992,6 +993,22 @@ bool UICommon::processOptions()
                 return UINotificationMessage::cannotFindMachineByName(comVBox, vmNameOrUuid);
         }
         m_uManagedVMId = comMachine.GetId();
+
+#ifdef VBOX_WS_WIN
+        /* Assign a unique application user model ID (AppUserModelID) to this VM
+         * process. Without it the Windows taskbar uses heuristics to group windows
+         * and may put different VMs running VirtualBoxVM.exe under a single taskbar
+         * button. One VM per process means a per-VM ID is sufficient here.
+         * See github:gh-1001. */
+        if (!m_uManagedVMId.isNull())
+        {
+            const QString strAppUserModelId = QString("Oracle.VirtualBox.VirtualBoxVM.%1")
+                                                  .arg(m_uManagedVMId.toString(QUuid::WithoutBraces));
+            HRESULT hrc = SetCurrentProcessExplicitAppUserModelID((PCWSTR)strAppUserModelId.utf16());
+            AssertLogRelMsg(SUCCEEDED(hrc), ("GUI: Failed to set AppUserModelID '%ls': %Rhrc\n",
+                                             (PCWSTR)strAppUserModelId.utf16(), hrc));
+        }
+#endif /* VBOX_WS_WIN */
 
         if (m_fSeparateProcess)
         {
