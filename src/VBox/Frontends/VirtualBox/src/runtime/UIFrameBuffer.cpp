@@ -1454,9 +1454,18 @@ void UIFrameBufferPrivate::drawImageRect(QPainter &painter, const QImage &image,
                              iSubImageWidth, iSubImageHeight,
                              image.bytesPerLine(), image.format());
 
+    /* Take the device-pixel-ratio into account while the sub-image is still a
+     * read-only wrapper around the frame-buffer: QImage::setDevicePixelRatio()
+     * only detaches the metadata, whereas QPixmap::setDevicePixelRatio() below
+     * would detach (and thus deep-copy) the pixel data of the sub-pixmap that
+     * shares it with this sub-image. */
+    subImage.setDevicePixelRatio(dDevicePixelRatio);
+
     /* Create sub-pixmap on the basis of sub-image above (1st copy involved): */
     QPixmap subPixmap = QPixmap::fromImage(subImage);
-    /* Take the device-pixel-ratio into account: */
+    /* Take the device-pixel-ratio into account: Keep this for the case the
+     * sub-pixmap doesn't share the sub-image data (e.g. format conversion),
+     * otherwise it's a cheap no-op. */
     subPixmap.setDevicePixelRatio(dDevicePixelRatio);
 
     /* Which point we should draw corresponding sub-pixmap? */
