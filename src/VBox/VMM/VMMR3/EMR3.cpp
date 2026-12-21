@@ -1676,7 +1676,18 @@ int emR3ForcedActions(PVM pVM, PVMCPU pVCpu, int rc)
         {
             CPUM_IMPORT_EXTRN_RCSTRICT(pVCpu, ~CPUMCTX_EXTRN_KEEPER_MASK, rc);
             rc2 = VMR3ReqProcessU(pVM->pUVM, pVCpu->idCpu, false /*fPriorityOnly*/);
-            if (rc2 == VINF_EM_OFF || rc2 == VINF_EM_TERMINATE || rc2 == VINF_EM_RESET)
+            /*
+             * VINF_EM_WAIT_SIPI must not be merged with @a rc via UPDATE_RC below,
+             * as it is numerically larger than e.g. a pending VINF_EM_HALT from a
+             * NEM halt exit and would then be silently discarded.  The following
+             * VINF_EM_HALT case would set EMSTATE_HALTED and the SIPI request,
+             * which can only start a CPU in EMSTATE_WAIT_SIPI, would be dropped,
+             * leaving the AP parked while the BSP waits for it in the firmware.
+             */
+            if (   rc2 == VINF_EM_OFF
+                || rc2 == VINF_EM_TERMINATE
+                || rc2 == VINF_EM_RESET
+                || rc2 == VINF_EM_WAIT_SIPI)
             {
                 Log2(("emR3ForcedActions: returns %Rrc\n", rc2));
                 STAM_REL_PROFILE_STOP(&pVCpu->em.s.StatForcedActions, a);
