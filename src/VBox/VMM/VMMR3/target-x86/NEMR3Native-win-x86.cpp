@@ -5538,6 +5538,28 @@ static VBOXSTRICTRC nemHCWinRunGC(PVMCC pVM, PVMCPUCC pVCpu)
 VMMR3_INT_DECL(VBOXSTRICTRC) NEMR3RunGC(PVM pVM, PVMCPU pVCpu)
 {
     Assert(VM_IS_NEM_ENABLED(pVM));
+
+    /*
+     * EM may have accepted an event into TRPM and cleared the corresponding
+     * force flag, leaving it to the execution engine to dispatch the event
+     * (e.g. an NMI during a guest restart).  With VirtualBox's APIC emulation
+     * there is no pending-event state to hand it to Hyper-V, so inject it via
+     * IEM before entering the guest or it would stay pending forever.  The
+     * Hyper-V APIC backend deals with TRPM events when exporting state.
+     */
+    if (   !pVM->nem.s.fLocalApicEmulation
+        && TRPMHasTrap(pVCpu))
+    {
+        VBOXSTRICTRC rcStrict = nemHCWinImportStateIfNeededStrict(pVCpu, NEM_WIN_CPUMCTX_EXTRN_MASK_FOR_IEM_XCPT, "TRPM");
+        if (rcStrict == VINF_SUCCESS)
+        {
+            IEMTlbInvalidateAll(pVCpu);
+            rcStrict = IEMInjectTrpmEvent(pVCpu);
+        }
+        if (rcStrict != VINF_SUCCESS)
+            return rcStrict;
+    }
+
     return nemHCWinRunGC(pVM, pVCpu);
 }
 
