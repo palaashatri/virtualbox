@@ -245,6 +245,9 @@ private:
       * Parent will handle destruction itself. */
     void tellListenerToCloseUs();
 
+    /** Resizes dialog to its minimum size, bounded by the available screen space. */
+    void resizeToMinimum();
+
     /** Adjusts look&feel for disabled widget.
       * @param  pWidget   Brings the widget to adjust look&feel for. */
     static void adjustLookAndFeelForDisabledWidget(QWidget *pWidget);
