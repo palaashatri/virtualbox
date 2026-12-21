@@ -247,6 +247,14 @@ void UIMachineLogic::cleanup()
     cleanupDock();
 #endif /* VBOX_WS_MAC */
 
+    /* Cleanup log viewer dialog if any. It is an independent top-level window
+       which isn't destroyed along with us, so it would otherwise remain visible
+       but impossible to close (its close handler lives here) and keep its
+       connections to the shared action pool, duplicating action handlers of a
+       newly created machine logic. See github:gh-988. */
+    if (m_pLogViewerDialog)
+        UIVMLogViewerDialogFactory().cleanup(m_pLogViewerDialog);
+
     /* Cleanup menu: */
     cleanupMenu();
 
