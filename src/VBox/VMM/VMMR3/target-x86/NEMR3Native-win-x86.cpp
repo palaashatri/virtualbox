@@ -2997,6 +2997,33 @@ static int nemHCWinCopyStateToHyperV(PVMCC pVM, PVMCPUCC pVCpu)
 }
 
 
+/**
+ * Sets the APIC TPR from the guest CR8 value reported by Hyper-V.
+ *
+ * CR8 only holds TPR bits 7:4, so setting the TPR directly from CR8 drops the
+ * low four bits the guest may have written through the APIC.  If CR8 matches
+ * the current TPR's top bits, the current TPR is therefore set again
+ * unchanged; otherwise the guest changed CR8 and the TPR is set to CR8 << 4,
+ * clearing the low bits, just like a CR8 write on real hardware.
+ *
+ * The TPR is set even when unchanged because that also recalculates the PPR
+ * and signals the next pending interrupt.
+ *
+ * @param   pVCpu   The cross context per CPU structure.
+ * @param   uCr8    The CR8 value from Hyper-V.
+ */
+DECLINLINE(void) nemHCWinSetApicTprFromCr8(PVMCPUCC pVCpu, uint64_t uCr8)
+{
+    uint8_t const u8Cr8 = (uint8_t)(uCr8 & 0xf);
+    uint8_t       u8Tpr = 0;
+    int const     rc    = PDMApicGetTpr(pVCpu, &u8Tpr, NULL /*pfPending*/, NULL /*pu8PendingIntr*/);
+    if (RT_SUCCESS(rc) && (u8Tpr >> 4) == u8Cr8)
+        PDMApicSetTpr(pVCpu, u8Tpr);
+    else
+        PDMApicSetTpr(pVCpu, (uint8_t)(u8Cr8 << 4));
+}
+
+
 static int nemHCWinCopyStateFromHyperV(PVMCC pVM, PVMCPUCC pVCpu, uint64_t fWhat)
 {
     WHV_REGISTER_NAME  aenmNames[128];
@@ -3399,7 +3426,7 @@ static int nemHCWinCopyStateFromHyperV(PVMCC pVM, PVMCPUCC pVCpu, uint64_t fWhat
     {
         Assert(aenmNames[iReg] == WHvX64RegisterCr8);
         if (!pVCpu->CTX_SUFF(pVM)->nem.s.fLocalApicEmulation)
-            PDMApicSetTpr(pVCpu, (uint8_t)aValues[iReg].Reg64 << 4);
+            nemHCWinSetApicTprFromCr8(pVCpu, aValues[iReg].Reg64);
         iReg++;
     }
 
@@ -4139,7 +4166,7 @@ DECLINLINE(void) nemR3WinCopyStateFromX64Header(PVMCPUCC pVCpu, WHV_VP_EXIT_CONT
                                                                     pExitCtx->ExecutionState.InterruptShadow,
                                                                     pExitCtx->Rip);
     if (!pVCpu->CTX_SUFF(pVM)->nem.s.fLocalApicEmulation)
-        PDMApicSetTpr(pVCpu, pExitCtx->Cr8 << 4);
+        nemHCWinSetApicTprFromCr8(pVCpu, pExitCtx->Cr8);
     else
         PDMApicImportState(pVCpu);
 
