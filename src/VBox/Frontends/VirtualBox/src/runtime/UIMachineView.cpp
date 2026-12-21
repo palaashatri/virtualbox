@@ -622,6 +622,12 @@ bool UIMachineView::nativeEventPreprocessor(const QByteArray &eventType, void *p
             case XCB_KEY_PRESS:
             case XCB_KEY_RELEASE:
                 {
+                    /* Ignore key events while we are not focused, they belong to another
+                     * window of this process.  The native event filter has to stay installed
+                     * in that case, see UIMachineView::focusOutEvent() for details. */
+                    if (!hasFocus())
+                        return false;
+
                     /* Delegate key-event handling to the keyboard-handler: */
                     return machineLogic()->keyboardHandler()->nativeEventFilter(pMessage, screenId());
                 }
@@ -2007,6 +2013,16 @@ void UIMachineView::focusInEvent(QFocusEvent *pEvent)
 
 void UIMachineView::focusOutEvent(QFocusEvent *pEvent)
 {
+#ifdef VBOX_WS_NIX
+    /* Keep the native event filter installed while we are not focused.  On X11 the
+     * keyboard grab comes with a synchronous passive grab for all mouse buttons on
+     * the root window (see UIKeyboardHandler::finaliseCaptureKeyboard()).  If that
+     * grab is activated while the view is not focused, which XWayland has been
+     * observed to do right after sending us a focus-out event, the button press
+     * still has to be seen and replayed by UIMouseHandler or the pointer remains
+     * frozen and no window responds to mouse buttons anymore.  Keyboard events are
+     * ignored by the filter while we are not focused. */
+#else /* !VBOX_WS_NIX */
     /* If native event filter exists: */
     if (m_pNativeEventFilter)
     {
@@ -2015,6 +2031,7 @@ void UIMachineView::focusOutEvent(QFocusEvent *pEvent)
         delete m_pNativeEventFilter;
         m_pNativeEventFilter = 0;
     }
+#endif /* !VBOX_WS_NIX */
 
     /* Call to base-class: */
     QAbstractScrollArea::focusOutEvent(pEvent);
