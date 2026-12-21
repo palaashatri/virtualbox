@@ -76,7 +76,16 @@ done_os_specific:
   ; Delete Guest Additions directory (only if completely empty).
   RMDir /REBOOTOK "$INSTDIR"
 
-  ; Delete desktop & start menu entries
+  ; Delete desktop & start menu entries.  These are created in the all-users
+  ; context (see VBoxGuestAdditions.nsi), so delete them from there.
+  SetShellVarContext all
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\Uninstall.lnk"
+  Delete "$SMPROGRAMS\${PRODUCT_NAME}\Website.url"
+  RMDir  "$SMPROGRAMS\${PRODUCT_NAME}"
+
+  ; Older installers created the entries in the current user's profile, so
+  ; clean those up as well when uninstalling as that user.
+  SetShellVarContext current
   Delete "$SMPROGRAMS\${PRODUCT_NAME}\Uninstall.lnk"
   Delete "$SMPROGRAMS\${PRODUCT_NAME}\Website.url"
   RMDir  "$SMPROGRAMS\${PRODUCT_NAME}"
