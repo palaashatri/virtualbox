@@ -409,7 +409,10 @@ HRESULT PlatformX86::setCPUProperty(CPUPropertyTypeX86_T aProperty, BOOL aValue)
         {
             m->bd.backup();
             m->bd->fX2APIC = !!aValue;
-            m->bd->fAPIC   = !!aValue;
+            /* The x2APIC implies the APIC, so enabling it enables the APIC as well.
+               Disabling the x2APIC leaves the APIC setting alone (see github:gh-1029). */
+            if (aValue)
+                m->bd->fAPIC = true;
             break;
         }
 
