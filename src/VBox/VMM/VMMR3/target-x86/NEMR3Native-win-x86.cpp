@@ -2029,7 +2029,7 @@ static int nemR3WinDisableX2Apic(PVM pVM)
     };
     for (unsigned i = 0; i < RT_ELEMENTS(s_apszFirmwareConfigs); i++)
     {
-        pCfg = CFGMR3GetChild(CFGMR3GetRoot(pVM), "/Devices/APIC/0/Config");
+        pCfg = CFGMR3GetChild(CFGMR3GetRoot(pVM), s_apszFirmwareConfigs[i]);
         if (pCfg)
         {
             uint8_t bMode = 0;
